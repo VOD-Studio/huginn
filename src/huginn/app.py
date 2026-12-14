@@ -1,0 +1,627 @@
+"""The Telegram side: recording groups, the owner's commands and the draft buttons."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html
+import logging
+import sys
+import time
+from dataclasses import replace
+from datetime import datetime
+
+from telegram import (
+    BotCommand,
+    BotCommandScopeChat,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+    MessageOriginChannel,
+    MessageOriginChat,
+    MessageOriginHiddenUser,
+    MessageOriginUser,
+    Update,
+)
+from telegram.constants import ChatMemberStatus, ChatType, ParseMode, ReactionEmoji
+from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    ChatMemberHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from .config import Config, ConfigError
+from .github import GitHub
+from .llm import Summarizer
+from .spec import Range, SpecError, parse_range
+from .store import Draft, Store
+from .transcript import ChatLine, build_entries
+
+log = logging.getLogger("huginn")
+
+TEXT_LIMIT = 3500  # Telegram allows 4096; leave room for headers and HTML escaping
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+PRESENT = (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER, ChatMemberStatus.RESTRICTED)
+GONE = (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
+STATUS_TEXT = {
+    "created": "已经创建过了",
+    "cancelled": "已经取消了",
+    "creating": "正在创建",
+    "revising": "正在重写",
+}
+
+HELP = """<b>Huginn</b> 只听你一个人的。
+
+<b>群聊</b>
+你本人把我拉进群后，我就开始记录之后的群消息（Telegram 不给机器人看历史记录）。别人拉我进群我会自动退出。
+• /s — 总结最近 {default} 条
+• /s 300 — 最近 300 条；/s 6h、/s 2d — 最近 6 小时、2 天
+• 在群里回复某条消息发 /s — 从那条消息开始总结
+在这里发 /s 也行，有多个群时会让你选。群里的 /enable、/disable 用来开关记录。
+
+<b>转发</b>
+把任意聊天里的消息多选转发给我，它们会进收件箱，然后发 /s 总结收件箱。/clear 清空收件箱。
+
+<b>草稿</b>
+总结后，每个值得建 issue 的问题会单独发一条草稿，可以 ✅ 创建、🔄 重新生成或 ✖️ 取消。<b>回复草稿</b>写修改意见，我会照着改。
+
+/status 查看状态。"""
+
+
+def esc(text: object) -> str:
+    return html.escape(str(text), quote=False)
+
+
+def fmt_time(ts: int, cfg: Config) -> str:
+    return datetime.fromtimestamp(ts, cfg.tz).strftime("%m-%d %H:%M")
+
+
+def split_text(text: str, limit: int = TEXT_LIMIT) -> list[str]:
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    parts.append(text)
+    return parts
+
+
+def message_text(msg: Message, *, mark_forward: bool = True) -> str | None:
+    """Text worth recording for a message, with placeholders for attachments; None for noise such as stickers."""
+    tags = []
+    if msg.photo:
+        tags.append("[图片]")
+    elif msg.video:
+        tags.append("[视频]")
+    elif msg.animation:
+        tags.append("[动图]")
+    elif msg.voice:
+        tags.append("[语音]")
+    elif msg.video_note:
+        tags.append("[视频消息]")
+    elif msg.audio:
+        tags.append("[音频]")
+    elif msg.document:
+        tags.append(f"[文件 {msg.document.file_name or ''}]".replace(" ]", "]"))
+    elif msg.poll:
+        tags.append(f"[投票] {msg.poll.question} / " + " / ".join(o.text for o in msg.poll.options))
+    body = (msg.text or msg.caption or "").strip()
+    if not tags and not body:
+        return None
+    text = " ".join(part for part in [*tags, body] if part)
+    if mark_forward and msg.forward_origin is not None:
+        text = "[转发] " + text
+    return text
+
+
+def sender_key(msg: Message) -> str:
+    if msg.sender_chat is not None:
+        return f"c:{msg.sender_chat.id}"
+    if msg.from_user is not None:
+        return str(msg.from_user.id)
+    return "unknown"
+
+
+def forward_origin(msg: Message) -> tuple[str, int]:
+    """(sender key, original timestamp) of a message forwarded to the bot."""
+    origin = msg.forward_origin
+    if origin is None:
+        return sender_key(msg), int(msg.date.timestamp())
+    date = int(origin.date.timestamp())
+    if isinstance(origin, MessageOriginUser):
+        return str(origin.sender_user.id), date
+    if isinstance(origin, MessageOriginHiddenUser):
+        digest = hashlib.sha256(origin.sender_user_name.encode()).hexdigest()[:12]
+        return f"h:{digest}", date
+    if isinstance(origin, MessageOriginChat):
+        return f"c:{origin.sender_chat.id}", date
+    if isinstance(origin, MessageOriginChannel):
+        return f"c:{origin.chat.id}", date
+    return "unknown", date
+
+
+def render_draft(draft: Draft, note: str = "") -> str:
+    """HTML for a draft message. `note` must already be HTML."""
+    body = draft.body
+    if len(body) > 3000:
+        body = body[:3000] + "\n…（预览已截断，创建时使用完整正文）"
+    labels = ", ".join(draft.labels) or "无"
+    text = (
+        f"<b>📝 草稿 #{draft.id}</b>\n"
+        f"<b>标题：</b>{esc(draft.title)}\n"
+        f"<b>标签：</b>{esc(labels)}\n"
+        f"<blockquote expandable>{esc(body)}</blockquote>"
+    )
+    return text + (f"\n{note}" if note else "")
+
+
+def draft_keyboard(draft_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ 创建 issue", callback_data=f"d:{draft_id}:create"),
+                InlineKeyboardButton("🔄 重新生成", callback_data=f"d:{draft_id}:regen"),
+                InlineKeyboardButton("✖️ 取消", callback_data=f"d:{draft_id}:cancel"),
+            ]
+        ]
+    )
+
+
+class Huginn:
+    def __init__(self, cfg: Config, store: Store | None = None, llm: Summarizer | None = None, github: GitHub | None = None):
+        self.cfg = cfg
+        self.store = store or Store(cfg.db_path)
+        self.llm = llm or Summarizer(cfg)
+        self.github = github or (GitHub(cfg.github_token, cfg.github_repo) if cfg.github_token else None)
+        self._tasks: set[asyncio.Task] = set()
+
+    # wiring
+
+    def build(self) -> Application:
+        app = (
+            ApplicationBuilder()
+            .token(self.cfg.bot_token)
+            .concurrent_updates(True)
+            .post_init(self._post_init)
+            .post_shutdown(self._post_shutdown)
+            .build()
+        )
+        owner = filters.User(user_id=self.cfg.owner_id) & filters.UpdateType.MESSAGE
+        private = filters.ChatType.PRIVATE
+        groups = filters.ChatType.GROUPS
+        app.add_handler(ChatMemberHandler(self.on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+        app.add_handler(CommandHandler(["s", "summarize"], self.cmd_summarize, filters=owner))
+        app.add_handler(CommandHandler("enable", self.cmd_enable, filters=owner & groups))
+        app.add_handler(CommandHandler("disable", self.cmd_disable, filters=owner & groups))
+        app.add_handler(CommandHandler("status", self.cmd_status, filters=owner & private))
+        app.add_handler(CommandHandler("clear", self.cmd_clear, filters=owner & private))
+        app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=owner & private))
+        app.add_handler(CallbackQueryHandler(self.on_callback))
+        app.add_handler(MessageHandler(owner & private & ~filters.COMMAND, self.on_private))
+        # Recording runs in its own group so it sees messages the handlers above also matched.
+        app.add_handler(MessageHandler(groups & filters.StatusUpdate.MIGRATE, self.on_migrate), group=1)
+        app.add_handler(MessageHandler(groups & ~filters.COMMAND & ~filters.StatusUpdate.ALL, self.on_group_message), group=1)
+        app.add_error_handler(self.on_error)
+        return app
+
+    async def _post_init(self, app: Application) -> None:
+        reset = self.store.reset_stuck_drafts()
+        if reset:
+            log.info("reset %d drafts left mid-operation by the last run", reset)
+        if not app.bot.can_read_all_group_messages:
+            log.warning("privacy mode is on: the bot only sees group messages where it is an admin")
+        try:
+            await app.bot.set_my_commands(
+                [
+                    BotCommand("s", "总结群聊或收件箱"),
+                    BotCommand("status", "查看状态"),
+                    BotCommand("clear", "清空收件箱"),
+                    BotCommand("help", "使用说明"),
+                ],
+                scope=BotCommandScopeChat(self.cfg.owner_id),
+            )
+        except TelegramError as e:
+            log.warning("could not set the command menu (has the owner started the bot?): %s", e)
+        self._spawn(self._prune_loop())
+        log.info("huginn started as @%s, owner %s, model %s", app.bot.username, self.cfg.owner_id, self.cfg.model)
+
+    async def _post_shutdown(self, app: Application) -> None:
+        for task in self._tasks:
+            task.cancel()
+        if self.github:
+            await self.github.close()
+        self.store.close()
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _prune_loop(self) -> None:
+        while True:
+            removed = self.store.prune(int(time.time()) - self.cfg.retention_days * 86400)
+            if removed:
+                log.info("pruned %d rows older than %d days", removed, self.cfg.retention_days)
+            await asyncio.sleep(6 * 3600)
+
+    async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        log.error("error while handling an update", exc_info=context.error)
+
+    # helpers
+
+    async def dm(self, bot, text: str, **kwargs) -> Message | None:
+        try:
+            return await bot.send_message(self.cfg.owner_id, text, link_preview_options=NO_PREVIEW, **kwargs)
+        except Forbidden:
+            log.warning("cannot message the owner; they need to open the bot and press Start")
+            return None
+
+    async def _try_delete(self, msg: Message) -> None:
+        try:
+            await msg.delete()
+        except TelegramError:
+            pass  # needs admin rights in groups; not important
+
+    def parse(self, arg: str) -> Range:
+        return parse_range(arg, default_count=self.cfg.default_count, max_count=self.cfg.max_count, now=int(time.time()))
+
+    async def privacy_warning(self, bot, chat_id: int) -> str:
+        if bot.can_read_all_group_messages:
+            return ""
+        try:
+            me = await bot.get_chat_member(chat_id, bot.id)
+            if me.status == ChatMemberStatus.ADMINISTRATOR:
+                return ""
+        except TelegramError:
+            pass
+        return (
+            "\n\n⚠️ 我现在开着隐私模式，在这个群里只能看到命令，看不到普通消息。二选一："
+            "\n• 把我设成这个群的管理员（不需要任何权限）"
+            "\n• 或者在 @BotFather 里 /setprivacy → 选我 → Disable，然后把我移出群再拉回来"
+        )
+
+    # group membership
+
+    async def on_my_chat_member(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        change = update.my_chat_member
+        chat = change.chat
+        if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+            return
+        old, new = change.old_chat_member.status, change.new_chat_member.status
+        title = chat.title or str(chat.id)
+        if new in PRESENT and old in GONE:
+            if change.from_user.id == self.cfg.owner_id:
+                self.store.enable_chat(chat.id, title)
+                warning = await self.privacy_warning(context.bot, chat.id)
+                await self.dm(context.bot, f"已加入「{esc(title)}」，开始记录之后的消息。{warning}", parse_mode=ParseMode.HTML)
+            elif not self.store.is_enabled(chat.id):
+                who = change.from_user.full_name
+                log.info("left chat %s (%s): added by %s (%s)", chat.id, title, who, change.from_user.id)
+                try:
+                    await context.bot.leave_chat(chat.id)
+                except TelegramError as e:
+                    log.warning("could not leave chat %s: %s", chat.id, e)
+                await self.dm(context.bot, f"有人（{esc(who)}，ID {change.from_user.id}）把我拉进了「{esc(title)}」，已经自动退出。", parse_mode=ParseMode.HTML)
+        elif new in PRESENT:
+            if self.store.is_enabled(chat.id):
+                self.store.set_title(chat.id, title)
+        elif new in GONE and self.store.is_enabled(chat.id):
+            self.store.disable_chat(chat.id)
+            await self.dm(context.bot, f"我已经不在「{esc(title)}」里了，停止记录。", parse_mode=ParseMode.HTML)
+
+    async def on_migrate(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        if msg.migrate_to_chat_id and self.store.chat_title(msg.chat_id) is not None:
+            self.store.migrate_chat(msg.chat_id, msg.migrate_to_chat_id)
+            log.info("chat %s became supergroup %s", msg.chat_id, msg.migrate_to_chat_id)
+
+    async def on_group_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        if msg is None or not self.store.is_enabled(msg.chat_id):
+            return
+        text = message_text(msg)
+        if text is None:
+            return
+        reply = msg.reply_to_message
+        if reply is not None and msg.is_topic_message and reply.message_id == msg.message_thread_id:
+            reply = None  # every message in a topic "replies" to the topic's first message
+        line = ChatLine(msg.message_id, int(msg.date.timestamp()), sender_key(msg), reply.message_id if reply else None, text)
+        self.store.add_message(msg.chat_id, line, msg.message_thread_id if msg.is_topic_message else None)
+
+    async def cmd_enable(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat
+        await self._try_delete(update.effective_message)
+        self.store.enable_chat(chat.id, chat.title or str(chat.id))
+        warning = await self.privacy_warning(context.bot, chat.id)
+        await self.dm(context.bot, f"开始记录「{esc(chat.title)}」。{warning}", parse_mode=ParseMode.HTML)
+
+    async def cmd_disable(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat
+        await self._try_delete(update.effective_message)
+        self.store.disable_chat(chat.id)
+        await self.dm(context.bot, f"停止记录「{esc(chat.title)}」。已经记下的消息会按保留期自动删除。", parse_mode=ParseMode.HTML)
+
+    # owner commands
+
+    async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.effective_message.reply_text(
+            HELP.format(default=self.cfg.default_count), parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW
+        )
+
+    async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        lines = ["<b>记录中的群</b>"]
+        chats = self.store.enabled_chats()
+        for chat in chats:
+            since = f"，最早 {fmt_time(chat.oldest, self.cfg)}" if chat.oldest else ""
+            lines.append(f"• {esc(chat.title)}：{chat.count} 条{since}")
+        if not chats:
+            lines.append("• 还没有。你本人把我拉进群就会开始记录。")
+        lines.append(f"\n<b>收件箱</b>：{self.store.inbox_count()} 条")
+        lines.append(
+            f"<b>GitHub</b>：{esc(self.cfg.github_repo)}"
+            + ("" if self.github else "（⚠️ 没配置 GITHUB_TOKEN，暂时不能建 issue）")
+        )
+        lines.append(f"<b>模型</b>：{esc(self.cfg.model)}，思考等级 {esc(self.cfg.reasoning_effort)}")
+        lines.append(f"<b>保留</b>：{self.cfg.retention_days} 天")
+        if not context.bot.can_read_all_group_messages:
+            lines.append("\n⚠️ 隐私模式开着：只有在我是管理员的群里才能看到普通消息。")
+        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    async def cmd_clear(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        removed = self.store.clear_inbox()
+        await update.effective_message.reply_text(f"收件箱已清空（{removed} 条）。")
+
+    async def cmd_summarize(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        chat = update.effective_chat
+        arg = " ".join(context.args or [])
+        if chat.type == ChatType.PRIVATE:
+            await self._summarize_from_private(msg, context, arg)
+            return
+        await self._try_delete(msg)
+        if not self.store.is_enabled(chat.id):
+            await self.dm(context.bot, f"「{esc(chat.title)}」还没开始记录，先在群里发 /enable。", parse_mode=ParseMode.HTML)
+            return
+        try:
+            rng = self.parse(arg)
+        except SpecError as e:
+            await self.dm(context.bot, str(e))
+            return
+        reply = msg.reply_to_message
+        if reply is not None and not (msg.is_topic_message and reply.message_id == msg.message_thread_id):
+            rng = replace(rng, count=self.cfg.max_count, since=None, from_message_id=reply.message_id, label="从你回复的那条消息起")
+        thread = msg.message_thread_id if msg.is_topic_message else None
+        await self.summarize_chat(context.bot, chat.id, rng, thread)
+
+    async def _summarize_from_private(self, msg: Message, context: ContextTypes.DEFAULT_TYPE, arg: str) -> None:
+        if not arg and self.store.inbox_count():
+            await self.summarize_inbox(context.bot)
+            return
+        try:
+            rng = self.parse(arg)
+        except SpecError as e:
+            await msg.reply_text(str(e))
+            return
+        chats = self.store.enabled_chats()
+        if not chats:
+            await msg.reply_text("还没有在记录的群，收件箱也是空的。\n• 你本人把我拉进群后，我会开始记录群消息\n• 或者把要总结的消息转发给我，再发 /s")
+            return
+        if len(chats) == 1:
+            await self.summarize_chat(context.bot, chats[0].chat_id, rng)
+            return
+        keyboard = [
+            [InlineKeyboardButton(f"{chat.title}（{chat.count} 条）", callback_data=f"g:{chat.chat_id}:{arg.strip() or '-'}")]
+            for chat in chats
+        ]
+        await msg.reply_text(f"总结哪个群的{rng.label}？", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    # summarizing
+
+    async def summarize_chat(self, bot, chat_id: int, rng: Range, thread_id: int | None = None) -> None:
+        title = self.store.chat_title(chat_id) or str(chat_id)
+        lines = self.store.fetch_messages(chat_id, rng, thread_id)
+        if not lines:
+            await self.dm(bot, f"「{esc(title)}」{esc(rng.label)}没有记录到消息。", parse_mode=ParseMode.HTML)
+            return
+        span = f"{fmt_time(lines[0].date, self.cfg)} 至 {fmt_time(lines[-1].date, self.cfg)}"
+        # The model does not need the group's name, so it cannot leak into an issue.
+        await self.run_job(bot, f"「{title}」{rng.label}（{span}）", f"Telegram 用户群，{span}", lines)
+
+    async def summarize_inbox(self, bot) -> None:
+        lines = self.store.inbox()
+        newest = max(line.message_id for line in lines)
+        if await self.run_job(bot, f"收件箱里的 {len(lines)} 条转发消息", "维护者转发过来的 Telegram 消息", lines):
+            self.store.clear_inbox(newest)
+            await self.dm(bot, "收件箱已清空。")
+
+    async def run_job(self, bot, display: str, source: str, lines: list[ChatLine]) -> bool:
+        status = await self.dm(bot, f"⏳ 正在总结{display}，共 {len(lines)} 条…")
+        entries, speakers = build_entries(lines, self.cfg.tz, str(self.cfg.owner_id))
+        started = time.monotonic()
+        try:
+            result = await self.llm.analyze(entries, source, len(lines), speakers)
+        except Exception as e:
+            log.exception("summary failed")
+            text = f"❌ 总结失败：{e}"
+            if status:
+                await status.edit_text(text[:TEXT_LIMIT])
+            else:
+                await self.dm(bot, text[:TEXT_LIMIT])
+            return False
+        log.info("summarized %d messages in %.1fs, %d drafts", len(lines), time.monotonic() - started, len(result.issues))
+        job_id = self.store.add_job(display, result.material)
+        parts = split_text(result.summary or "（模型没有给出总结）")
+        header = f"📋 <b>{esc(display)}</b>，共 {len(lines)} 条\n\n"
+        if status:
+            await status.edit_text(header + esc(parts[0]), parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+        else:
+            await self.dm(bot, header + esc(parts[0]), parse_mode=ParseMode.HTML)
+        for part in parts[1:]:
+            await self.dm(bot, part)
+        if not result.issues:
+            await self.dm(bot, "没有发现需要建 issue 的问题或需求。")
+            return True
+        await self.dm(bot, f"找到 {len(result.issues)} 个可以建 issue 的候选，逐个确认：")
+        for issue in result.issues:
+            draft = self.store.add_draft(job_id, issue.title, issue.body, issue.labels)
+            await self.send_draft(bot, draft)
+        return True
+
+    async def send_draft(self, bot, draft: Draft) -> None:
+        sent = await self.dm(
+            bot,
+            render_draft(draft, "<i>回复这条消息写修改意见，我会照着改。</i>"),
+            parse_mode=ParseMode.HTML,
+            reply_markup=draft_keyboard(draft.id),
+        )
+        if sent:
+            self.store.set_draft_message(draft.id, sent.message_id)
+
+    async def edit_draft(self, bot, draft: Draft, note: str, buttons: bool) -> None:
+        if draft.tg_message_id is None:
+            return
+        try:
+            await bot.edit_message_text(
+                render_draft(draft, note),
+                chat_id=self.cfg.owner_id,
+                message_id=draft.tg_message_id,
+                parse_mode=ParseMode.HTML,
+                reply_markup=draft_keyboard(draft.id) if buttons else None,
+                link_preview_options=NO_PREVIEW,
+            )
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                log.warning("could not edit draft %s: %s", draft.id, e)
+
+    # private chat: forwarded messages and feedback on drafts
+
+    async def on_private(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        reply = msg.reply_to_message
+        if reply is not None and reply.from_user is not None and reply.from_user.id == context.bot.id:
+            draft = self.store.draft_by_message(reply.message_id)
+            if draft is not None:
+                feedback = (msg.text or msg.caption or "").strip()
+                if feedback:
+                    await self.revise(context.bot, draft.id, feedback)
+                return
+        text = message_text(msg, mark_forward=False)
+        if text is None:
+            return
+        was_empty = self.store.inbox_count() == 0
+        key, date = forward_origin(msg)
+        self.store.add_inbox(date, key, text)
+        try:
+            await msg.set_reaction(ReactionEmoji.OK_HAND)
+        except TelegramError:
+            pass
+        if was_empty:
+            await msg.reply_text("已放进收件箱。转发完后发 /s 总结，/clear 清空。")
+
+    async def revise(self, bot, draft_id: int, feedback: str | None) -> None:
+        draft = self.store.get_draft(draft_id)
+        if draft is None:
+            return
+        if not self.store.transition(draft_id, "pending", "revising"):
+            await self.dm(bot, f"草稿 #{draft_id} {STATUS_TEXT.get(draft.status, '正在处理')}，不能再改。")
+            return
+        await self.edit_draft(bot, draft, "⏳ 正在重写…", buttons=False)
+        try:
+            new = await self.llm.revise(self.store.job_material(draft.job_id), draft.title, draft.body, draft.labels, feedback)
+        except Exception as e:
+            log.exception("revision failed")
+            self.store.transition(draft_id, "revising", "pending")
+            await self.edit_draft(bot, draft, f"❌ 重写失败：{esc(e)}", buttons=True)
+            return
+        await self.edit_draft(bot, draft, "<i>↓ 已重写，见下面的新版本</i>", buttons=False)
+        await self.send_draft(bot, self.store.update_draft(draft_id, new.title, new.body, new.labels))
+
+    # buttons
+
+    async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query.from_user.id != self.cfg.owner_id:
+            await query.answer()
+            return
+        kind, _, rest = (query.data or "").partition(":")
+        if kind == "g":
+            chat_id, _, arg = rest.partition(":")
+            await query.answer()
+            try:
+                await query.edit_message_reply_markup(None)
+            except TelegramError:
+                pass
+            try:
+                rng = self.parse("" if arg == "-" else arg)
+            except SpecError as e:
+                await self.dm(context.bot, str(e))
+                return
+            await self.summarize_chat(context.bot, int(chat_id), rng)
+        elif kind == "d":
+            draft_id, _, action = rest.partition(":")
+            if action == "create":
+                await self.create_issue(context.bot, query, int(draft_id))
+            elif action == "regen":
+                await query.answer("正在重新生成…")
+                await self.revise(context.bot, int(draft_id), None)
+            elif action == "cancel":
+                await self.cancel_draft(context.bot, query, int(draft_id))
+            else:
+                await query.answer()
+        else:
+            await query.answer()
+
+    async def create_issue(self, bot, query: CallbackQuery, draft_id: int) -> None:
+        draft = self.store.get_draft(draft_id)
+        if draft is None:
+            await query.answer("找不到这个草稿", show_alert=True)
+            return
+        if self.github is None:
+            await query.answer("还没配置 GITHUB_TOKEN，暂时不能创建", show_alert=True)
+            return
+        if not self.store.transition(draft_id, "pending", "creating"):
+            await query.answer(f"这个草稿{STATUS_TEXT.get(draft.status, '正在处理')}")
+            return
+        await query.answer("正在创建…")
+        try:
+            url = await self.github.create_issue(draft.title, draft.body, draft.labels)
+        except Exception as e:
+            log.exception("creating issue failed")
+            self.store.transition(draft_id, "creating", "pending")
+            await self.edit_draft(bot, draft, f"❌ 创建失败：{esc(e)}", buttons=True)
+            return
+        self.store.mark_created(draft_id, url)
+        log.info("created issue %s from draft %s", url, draft_id)
+        await self.edit_draft(bot, draft, f'✅ 已创建：<a href="{esc(url)}">{esc(url)}</a>', buttons=False)
+
+    async def cancel_draft(self, bot, query: CallbackQuery, draft_id: int) -> None:
+        draft = self.store.get_draft(draft_id)
+        if draft is None or not self.store.transition(draft_id, "pending", "cancelled"):
+            await query.answer(f"这个草稿{STATUS_TEXT.get(draft.status if draft else '', '已经处理过了')}")
+            return
+        await query.answer("已取消")
+        await self.edit_draft(bot, draft, "✖️ 已取消", buttons=False)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    # httpx logs every request URL at INFO, and Telegram URLs contain the bot token.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    try:
+        cfg = Config.from_env()
+    except ConfigError as e:
+        sys.exit(f"config error: {e}")
+    Huginn(cfg).build().run_polling(
+        allowed_updates=["message", "edited_message", "callback_query", "my_chat_member"],
+    )
