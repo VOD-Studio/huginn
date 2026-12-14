@@ -1,0 +1,171 @@
+"""Talks to the OpenAI Responses API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+
+from openai import AsyncOpenAI
+
+from .config import Config
+from .redact import redact
+from .transcript import chunk_entries
+
+CONTEXT = """你是 Huginn，VOD-Studio 的助手，帮维护者整理 ArkClash 用户群里的反馈。ArkClash 是运行在 HarmonyOS（鸿蒙）上的 Clash 代理客户端，GitHub 仓库是 VOD-Studio/ArkClash。
+
+聊天记录每行的格式是 `#消息号 [月-日 时:分] 发言人 回复#消息号: 内容`。发言人已经换成"用户1""用户2"这样的代号，"维护者"是仓库维护者本人。[IP]、[订阅链接]、[节点链接]、[已打码] 等是已经打过码的内容。[图片]、[文件 …] 表示对方发了附件，你看不到附件内容。"""
+
+ISSUE_RULES = """issue 的写法：
+- 标题用中文，格式为 "[范围] 简短描述"。范围用小写英文单词，比如 vpn、subscription、proxy、rule、dns、core、ui、log、build、docs。
+- bug 的正文用下面的 Markdown 结构：
+  ### 设备型号与系统版本
+  ### ArkClash 版本
+  ### 复现步骤与现象
+  ### 日志
+  ### 来源
+- 功能需求的正文用：
+  ### 需求
+  ### 使用场景
+  ### 来源
+- 只写聊天里确实出现过的信息，不要编造或猜测。缺少的信息写"未提及"。
+- "日志"一节只放聊天里原样出现过的日志片段，放进代码块；没有就写"未提及"。
+- "来源"一节写"Telegram 用户群反馈"，再写提到的人数和日期范围，例如"Telegram 用户群反馈，2 位用户提及（12-13 至 12-14）"。
+- 标签只能从这些里选：{labels}。bug 用 bug，功能需求用 enhancement；新 issue 都加 needs-triage；缺设备、版本、复现步骤等关键信息时加 needs-info；需要真机才能验证（内核、NAPI、VPN 相关）时加 needs-device。
+
+隐私要求（非常重要）：仓库是公开的，issue 所有人都能看到。issue 的标题和正文里不能出现任何人名、"用户1"这类代号、Telegram 用户名或 ID、群名、手机号、邮箱、公网 IP、节点域名或地址、订阅链接、端口和密码的组合、UUID、token、secret 等凭据。指代用户时写"有用户""两位用户"。日志里有这类内容的，替换成 [已打码]。"""
+
+ANALYZE = """{context}
+
+你会收到一段聊天记录（或者长聊天记录的分段笔记），需要输出：
+1. summary：给维护者本人看的中文总结。用短条目写：讨论了哪些问题和需求、各自的现状或结论、维护者需要跟进的事。可以用代号指代发言人。不寒暄，不重复原文。
+2. issues：值得在 GitHub 建 issue 的候选，一个具体问题或需求对应一个。
+   - 只收录和 ArkClash 有关、具体、能落实的 bug 或功能需求。闲聊、已经解决的使用问题、和 ArkClash 无关的话题都不要收录。
+   - 维护者在聊天里已经说明是已知问题、正在修或已经修好的，不要再建 issue，在 summary 里提一句即可。
+   - 多人提到同一个问题时合并成一个 issue，在"来源"里写明人数。
+   - 没有值得建的就返回空数组。
+
+{rules}"""
+
+NOTES = """{context}
+
+这是一段很长的聊天记录中的第 {index}/{total} 部分，请先提炼成中文笔记，供之后汇总使用。
+保留所有和 ArkClash 有关的问题、需求、复现步骤、设备型号、系统版本、ArkClash 版本、日志片段（原样保留）、提出的人（用代号）、时间和讨论结论。省略闲聊。只输出笔记。"""
+
+REVISE = """{context}
+
+你的任务是修改一个已有的 issue 草稿。你会收到原始聊天材料、当前草稿，以及维护者的修改意见（如果有）。
+按意见修改；没有意见时，重新核对聊天材料，写一版更准确、更完整的。只输出这一个 issue。
+
+{rules}"""
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class IssueDraft:
+    title: str
+    body: str
+    labels: list[str]
+
+
+@dataclass(frozen=True)
+class Analysis:
+    summary: str
+    issues: list[IssueDraft]
+    material: str  # what the final call saw; kept so drafts can be revised later
+
+
+def _issue_schema(labels: tuple[str, ...]) -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["title", "body", "labels"],
+        "properties": {
+            "title": {"type": "string"},
+            "body": {"type": "string"},
+            "labels": {"type": "array", "items": {"type": "string", "enum": list(labels)}},
+        },
+    }
+
+
+def _analysis_schema(labels: tuple[str, ...]) -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["summary", "issues"],
+        "properties": {
+            "summary": {"type": "string"},
+            "issues": {"type": "array", "items": _issue_schema(labels)},
+        },
+    }
+
+
+class Summarizer:
+    def __init__(self, cfg: Config, client: AsyncOpenAI | None = None):
+        self.cfg = cfg
+        self.client = client or AsyncOpenAI(
+            api_key=cfg.openai_api_key, base_url=cfg.openai_base_url, timeout=900, max_retries=2
+        )
+        rules = ISSUE_RULES.format(labels="、".join(cfg.labels))
+        self.analyze_prompt = ANALYZE.format(context=CONTEXT, rules=rules)
+        self.revise_prompt = REVISE.format(context=CONTEXT, rules=rules)
+
+    async def _call(self, instructions: str, text: str, schema: dict | None = None, name: str = "") -> str:
+        kwargs: dict = {
+            "model": self.cfg.model,
+            "instructions": instructions,
+            "input": text,
+            "reasoning": {"effort": self.cfg.reasoning_effort},
+            "store": False,
+        }
+        if schema is not None:
+            kwargs["text"] = {"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}}
+        resp = await self.client.responses.create(**kwargs)
+        if resp.status != "completed":
+            reason = getattr(resp.incomplete_details, "reason", None)
+            raise LLMError(f"模型没有完成输出（{resp.status}{'，' + reason if reason else ''}）")
+        if not resp.output_text:
+            raise LLMError("模型返回了空内容")
+        return resp.output_text
+
+    def _clean(self, raw: dict) -> IssueDraft:
+        labels = [label for label in dict.fromkeys(raw.get("labels", [])) if label in self.cfg.labels]
+        return IssueDraft(
+            title=redact(raw["title"]).strip()[:256],
+            body=redact(raw["body"]).strip(),
+            labels=labels,
+        )
+
+    async def analyze(self, entries: list[str], source: str, n_messages: int, n_speakers: int) -> Analysis:
+        chunks = chunk_entries(entries, self.cfg.chunk_chars)
+        if len(chunks) <= 1:
+            header, body = "聊天记录", chunks[0] if chunks else ""
+        else:
+            notes = await asyncio.gather(
+                *(
+                    self._call(NOTES.format(context=CONTEXT, index=i + 1, total=len(chunks)), chunk)
+                    for i, chunk in enumerate(chunks)
+                )
+            )
+            header = "分段笔记（原聊天记录太长，已先分段提炼）"
+            body = "\n\n".join(f"【第 {i + 1}/{len(notes)} 段】\n{note}" for i, note in enumerate(notes))
+        material = f"来源：{source}\n共 {n_messages} 条消息，{n_speakers} 位发言人。\n\n{header}：\n{body}"
+        raw = json.loads(
+            await self._call(self.analyze_prompt, material, _analysis_schema(self.cfg.labels), "chat_analysis")
+        )
+        return Analysis(
+            summary=raw["summary"].strip(),
+            issues=[self._clean(issue) for issue in raw["issues"]],
+            material=material,
+        )
+
+    async def revise(self, material: str, title: str, body: str, labels: list[str], feedback: str | None) -> IssueDraft:
+        request = f"维护者的修改意见：{feedback}" if feedback else "维护者要求重新生成，没有给具体意见。"
+        text = (
+            f"{material}\n\n----\n当前草稿：\n标题：{title}\n标签：{', '.join(labels) or '无'}\n正文：\n{body}\n\n----\n{request}"
+        )
+        raw = json.loads(await self._call(self.revise_prompt, text, _issue_schema(self.cfg.labels), "issue_draft"))
+        return self._clean(raw)
