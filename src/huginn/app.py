@@ -220,8 +220,21 @@ class Huginn:
             log.info("reset %d drafts left mid-operation by the last run", reset)
         if not app.bot.can_read_all_group_messages:
             log.warning("privacy mode is on: the bot only sees group messages where it is an admin")
+        await self.set_commands(app.bot)
+        self._spawn(self._prune_loop())
+        log.info("huginn started as @%s, owner %s, model %s", app.bot.username, self.cfg.owner_id, self.cfg.model)
+
+    async def _post_shutdown(self, app: Application) -> None:
+        for task in self._tasks:
+            task.cancel()
+        if self.github:
+            await self.github.close()
+        self.store.close()
+
+    async def set_commands(self, bot) -> None:
+        """The command menu is shown only in the owner's private chat."""
         try:
-            await app.bot.set_my_commands(
+            await bot.set_my_commands(
                 [
                     BotCommand("s", "总结群聊或收件箱"),
                     BotCommand("status", "查看状态"),
@@ -232,15 +245,6 @@ class Huginn:
             )
         except TelegramError as e:
             log.warning("could not set the command menu (has the owner started the bot?): %s", e)
-        self._spawn(self._prune_loop())
-        log.info("huginn started as @%s, owner %s, model %s", app.bot.username, self.cfg.owner_id, self.cfg.model)
-
-    async def _post_shutdown(self, app: Application) -> None:
-        for task in self._tasks:
-            task.cancel()
-        if self.github:
-            await self.github.close()
-        self.store.close()
 
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
@@ -354,6 +358,8 @@ class Huginn:
     # owner commands
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_message.text.startswith("/start"):
+            await self.set_commands(context.bot)
         await update.effective_message.reply_text(
             HELP.format(default=self.cfg.default_count), parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW
         )

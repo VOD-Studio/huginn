@@ -10,6 +10,7 @@ StateDirectory=huginn
 EnvironmentFile=/etc/huginn/huginn.env
 Environment=HUGINN_DB=/var/lib/huginn/huginn.db
 Environment=PYTHONUNBUFFERED=1
+UMask=0077
 ExecStart=/opt/huginn/.venv/bin/huginn
 Restart=on-failure
 RestartSec=10
