@@ -1,0 +1,238 @@
+"""SQLite storage. Everything runs on the event loop thread, so one connection is enough."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .spec import Range
+from .transcript import ChatLine
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS chats (
+    chat_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    added_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    thread_id INTEGER,
+    date INTEGER NOT NULL,
+    sender_key TEXT NOT NULL,
+    reply_to INTEGER,
+    text TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS messages_by_date ON messages (chat_id, date);
+CREATE TABLE IF NOT EXISTS inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date INTEGER NOT NULL,
+    sender_key TEXT NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    material TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drafts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    issue_url TEXT,
+    tg_message_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS drafts_by_message ON drafts (tg_message_id);
+"""
+
+
+@dataclass(frozen=True)
+class ChatInfo:
+    chat_id: int
+    title: str
+    count: int
+    oldest: int | None
+
+
+@dataclass(frozen=True)
+class Draft:
+    id: int
+    job_id: int
+    title: str
+    body: str
+    labels: list[str]
+    status: str
+    issue_url: str | None
+    tg_message_id: int | None
+
+
+class Store:
+    def __init__(self, path: Path | str):
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.db.close()
+
+    # chats
+
+    def enable_chat(self, chat_id: int, title: str) -> None:
+        self.db.execute(
+            "INSERT INTO chats (chat_id, title, enabled, added_at) VALUES (?, ?, 1, ?) "
+            "ON CONFLICT (chat_id) DO UPDATE SET title = excluded.title, enabled = 1",
+            (chat_id, title, int(time.time())),
+        )
+
+    def disable_chat(self, chat_id: int) -> None:
+        self.db.execute("UPDATE chats SET enabled = 0 WHERE chat_id = ?", (chat_id,))
+
+    def is_enabled(self, chat_id: int) -> bool:
+        row = self.db.execute("SELECT enabled FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
+        return bool(row and row["enabled"])
+
+    def set_title(self, chat_id: int, title: str) -> None:
+        self.db.execute("UPDATE chats SET title = ? WHERE chat_id = ?", (title, chat_id))
+
+    def chat_title(self, chat_id: int) -> str | None:
+        row = self.db.execute("SELECT title FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
+        return row["title"] if row else None
+
+    def enabled_chats(self) -> list[ChatInfo]:
+        rows = self.db.execute(
+            "SELECT c.chat_id, c.title, COUNT(m.message_id) AS count, MIN(m.date) AS oldest "
+            "FROM chats c LEFT JOIN messages m ON m.chat_id = c.chat_id "
+            "WHERE c.enabled = 1 GROUP BY c.chat_id ORDER BY c.added_at"
+        ).fetchall()
+        return [ChatInfo(r["chat_id"], r["title"], r["count"], r["oldest"]) for r in rows]
+
+    def migrate_chat(self, old_id: int, new_id: int) -> None:
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute("DELETE FROM chats WHERE chat_id = ?", (new_id,))
+            self.db.execute("UPDATE chats SET chat_id = ? WHERE chat_id = ?", (new_id, old_id))
+            self.db.execute("UPDATE OR IGNORE messages SET chat_id = ? WHERE chat_id = ?", (new_id, old_id))
+            self.db.execute("DELETE FROM messages WHERE chat_id = ?", (old_id,))
+
+    # group messages
+
+    def add_message(self, chat_id: int, line: ChatLine, thread_id: int | None = None) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO messages (chat_id, message_id, thread_id, date, sender_key, reply_to, text) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (chat_id, line.message_id, thread_id, line.date, line.sender_key, line.reply_to, line.text),
+        )
+
+    def fetch_messages(self, chat_id: int, rng: Range, thread_id: int | None = None) -> list[ChatLine]:
+        where = ["chat_id = ?"]
+        args: list[object] = [chat_id]
+        if rng.since is not None:
+            where.append("date >= ?")
+            args.append(rng.since)
+        if rng.from_message_id is not None:
+            where.append("message_id >= ?")
+            args.append(rng.from_message_id)
+        if thread_id is not None:
+            where.append("thread_id = ?")
+            args.append(thread_id)
+        args.append(rng.count)
+        rows = self.db.execute(
+            f"SELECT message_id, date, sender_key, reply_to, text FROM messages WHERE {' AND '.join(where)} "
+            "ORDER BY date DESC, message_id DESC LIMIT ?",
+            args,
+        ).fetchall()
+        return [ChatLine(r["message_id"], r["date"], r["sender_key"], r["reply_to"], r["text"]) for r in reversed(rows)]
+
+    # inbox (messages forwarded to the bot in private)
+
+    def add_inbox(self, date: int, sender_key: str, text: str) -> int:
+        cur = self.db.execute("INSERT INTO inbox (date, sender_key, text) VALUES (?, ?, ?)", (date, sender_key, text))
+        return cur.lastrowid
+
+    def inbox(self) -> list[ChatLine]:
+        rows = self.db.execute("SELECT id, date, sender_key, text FROM inbox ORDER BY date, id").fetchall()
+        return [ChatLine(r["id"], r["date"], r["sender_key"], None, r["text"]) for r in rows]
+
+    def inbox_count(self) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM inbox").fetchone()[0]
+
+    def clear_inbox(self, up_to_id: int | None = None) -> int:
+        if up_to_id is None:
+            return self.db.execute("DELETE FROM inbox").rowcount
+        return self.db.execute("DELETE FROM inbox WHERE id <= ?", (up_to_id,)).rowcount
+
+    # jobs and drafts
+
+    def add_job(self, source: str, material: str) -> int:
+        cur = self.db.execute(
+            "INSERT INTO jobs (created_at, source, material) VALUES (?, ?, ?)", (int(time.time()), source, material)
+        )
+        return cur.lastrowid
+
+    def job_material(self, job_id: int) -> str:
+        row = self.db.execute("SELECT material FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return row["material"] if row else ""
+
+    def add_draft(self, job_id: int, title: str, body: str, labels: list[str]) -> Draft:
+        cur = self.db.execute(
+            "INSERT INTO drafts (job_id, created_at, title, body, labels) VALUES (?, ?, ?, ?, ?)",
+            (job_id, int(time.time()), title, body, json.dumps(labels)),
+        )
+        return self.get_draft(cur.lastrowid)
+
+    def _draft(self, row: sqlite3.Row | None) -> Draft | None:
+        if row is None:
+            return None
+        return Draft(
+            row["id"], row["job_id"], row["title"], row["body"], json.loads(row["labels"]),
+            row["status"], row["issue_url"], row["tg_message_id"],
+        )
+
+    def get_draft(self, draft_id: int) -> Draft | None:
+        return self._draft(self.db.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone())
+
+    def draft_by_message(self, tg_message_id: int) -> Draft | None:
+        return self._draft(self.db.execute("SELECT * FROM drafts WHERE tg_message_id = ?", (tg_message_id,)).fetchone())
+
+    def set_draft_message(self, draft_id: int, tg_message_id: int) -> None:
+        self.db.execute("UPDATE drafts SET tg_message_id = ? WHERE id = ?", (tg_message_id, draft_id))
+
+    def transition(self, draft_id: int, old: str, new: str) -> bool:
+        """Moves a draft from one status to another; False if it was not in `old` (someone got there first)."""
+        cur = self.db.execute("UPDATE drafts SET status = ? WHERE id = ? AND status = ?", (new, draft_id, old))
+        return cur.rowcount == 1
+
+    def update_draft(self, draft_id: int, title: str, body: str, labels: list[str]) -> Draft:
+        self.db.execute(
+            "UPDATE drafts SET title = ?, body = ?, labels = ?, status = 'pending' WHERE id = ?",
+            (title, body, json.dumps(labels), draft_id),
+        )
+        return self.get_draft(draft_id)
+
+    def mark_created(self, draft_id: int, url: str) -> None:
+        self.db.execute("UPDATE drafts SET status = 'created', issue_url = ? WHERE id = ?", (url, draft_id))
+
+    def reset_stuck_drafts(self) -> int:
+        return self.db.execute("UPDATE drafts SET status = 'pending' WHERE status IN ('creating', 'revising')").rowcount
+
+    # housekeeping
+
+    def prune(self, before: int) -> int:
+        removed = self.db.execute("DELETE FROM messages WHERE date < ?", (before,)).rowcount
+        removed += self.db.execute("DELETE FROM inbox WHERE date < ?", (before,)).rowcount
+        removed += self.db.execute("DELETE FROM jobs WHERE created_at < ?", (before,)).rowcount
+        return removed
