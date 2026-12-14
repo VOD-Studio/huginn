@@ -1,0 +1,31 @@
+[Unit]
+Description=Huginn Telegram bot (ArkClash feedback to GitHub issues)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=huginn
+EnvironmentFile=/etc/huginn/huginn.env
+Environment=HUGINN_DB=/var/lib/huginn/huginn.db
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/huginn/.venv/bin/huginn
+Restart=on-failure
+RestartSec=10
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryMax=400M
+
+[Install]
+WantedBy=multi-user.target
