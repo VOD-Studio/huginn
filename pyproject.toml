@@ -5,6 +5,8 @@ description = "Telegram bot that summarizes ArkClash group chats and drafts GitH
 authors = [
     { name = "xfy", email = "i@rua.plus" }
 ]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28.1",
