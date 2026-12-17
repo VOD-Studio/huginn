@@ -9,6 +9,7 @@ import logging
 import sys
 import time
 from collections import defaultdict, deque
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
@@ -88,7 +89,7 @@ HELP = CHAT_HELP + """
 /menu 调整命令菜单，/leave 选择要退出的群。修改前我会发预览，等你点按钮确认。
 
 <b>群聊</b>
-你本人把我拉进群后，我就开始记录之后的群消息（Telegram 不给机器人看历史记录）。别人拉我进群我会自动退出。
+任一授权管理员把我拉进群后，我就开始记录之后的群消息（Telegram 不给机器人看历史记录）。其他人拉我进群我会自动退出。
 • /s — 总结最近 {default} 条
 • /s 300 — 最近 300 条；/s 6h、/s 2d — 最近 6 小时、2 天
 • 在群里回复某条消息发 /s — 从那条消息开始总结
@@ -254,12 +255,23 @@ class Huginn:
     def __init__(self, cfg: Config, store: Store | None = None, llm: Summarizer | None = None, github: GitHub | None = None):
         self.cfg = cfg
         self.store = store or Store(cfg.db_path)
+        self.groups = self.store
         self.llm = llm or Summarizer(cfg)
         self.profile = ProfileManager(cfg, self.store, self.llm)
         self.github = github or (GitHub(cfg.github_token, cfg.github_repo) if cfg.github_token else None)
         self._tasks: set[asyncio.Task] = set()
         self._chat_users = filters.User(user_id=cfg.chat_user_ids) & ~filters.SenderChat.ALL
         self._conversations: dict[tuple[int, int | None, int], Conversation] = defaultdict(Conversation)
+
+        # Bind each admin's handlers once. Shared clients, group records and chat
+        # locks stay on the same event loop. Never swap the active user on an update.
+        self.admins = {cfg.owner_id: self}
+        for user_id in cfg.admin_ids - {cfg.owner_id}:
+            admin = copy(self)
+            admin.cfg = replace(cfg, owner_id=user_id, extra_admin_ids=cfg.admin_ids - {user_id})
+            admin.store = self.groups.for_admin(user_id)
+            admin.profile = ProfileManager(admin.cfg, self.groups, self.llm)
+            self.admins[user_id] = admin
 
     # wiring
 
@@ -272,24 +284,26 @@ class Huginn:
             .post_shutdown(self._post_shutdown)
             .build()
         )
-        incoming = filters.User(user_id=self.cfg.owner_id) & ~filters.SenderChat.ALL & filters.UpdateType.MESSAGE
-        owner = incoming & ~filters.FORWARDED
         chat_user = self._chat_users & filters.UpdateType.MESSAGE & ~filters.FORWARDED
         private = filters.ChatType.PRIVATE
         groups = filters.ChatType.GROUPS
         app.add_handler(ChatMemberHandler(self.on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+        for user_id, admin in self.admins.items():
+            incoming = filters.User(user_id=user_id) & ~filters.SenderChat.ALL & filters.UpdateType.MESSAGE
+            owner = incoming & ~filters.FORWARDED
+            app.add_handler(CommandHandler(["s", "summarize"], admin.cmd_summarize, filters=owner))
+            app.add_handler(CommandHandler("enable", admin.cmd_enable, filters=owner & groups))
+            app.add_handler(CommandHandler("disable", admin.cmd_disable, filters=owner & groups))
+            app.add_handler(CommandHandler("status", admin.cmd_status, filters=owner & private))
+            app.add_handler(CommandHandler("clear", admin.cmd_clear, filters=owner & private))
+            app.add_handler(CommandHandler(list(PROFILE_COMMANDS), admin.profile.command, filters=owner & private))
+            # A forwarded command is inbox material, never an instruction to the bot.
+            inbox = incoming & private & (~filters.COMMAND | filters.FORWARDED)
+            app.add_handler(MessageHandler(inbox, admin.on_private))
         app.add_handler(CommandHandler("chat", self.cmd_chat, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler("new", self.cmd_new, filters=chat_user & (private | groups)))
-        app.add_handler(CommandHandler(["s", "summarize"], self.cmd_summarize, filters=owner))
-        app.add_handler(CommandHandler("enable", self.cmd_enable, filters=owner & groups))
-        app.add_handler(CommandHandler("disable", self.cmd_disable, filters=owner & groups))
-        app.add_handler(CommandHandler("status", self.cmd_status, filters=owner & private))
-        app.add_handler(CommandHandler("clear", self.cmd_clear, filters=owner & private))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=chat_user & private))
-        app.add_handler(CommandHandler(list(PROFILE_COMMANDS), self.profile.command, filters=owner & private))
         app.add_handler(CallbackQueryHandler(self.on_callback))
-        # A forwarded command is inbox material, never an instruction to the bot.
-        app.add_handler(MessageHandler(incoming & private & (~filters.COMMAND | filters.FORWARDED), self.on_private))
         # Other chat users have no access to draft replies, attachments or the owner's inbox.
         app.add_handler(MessageHandler(chat_user & private & filters.TEXT & ~filters.COMMAND, self.on_chat_text))
         # Recording runs in its own group so it sees messages the handlers above also matched.
@@ -299,12 +313,13 @@ class Huginn:
         return app
 
     async def _post_init(self, app: Application) -> None:
-        reset = self.store.reset_stuck_drafts()
+        reset = sum(admin.store.reset_stuck_drafts() for admin in self.admins.values())
         if reset:
             log.info("reset %d drafts left mid-operation by the last run", reset)
         if not app.bot.can_read_all_group_messages:
             log.warning("privacy mode is on: the bot only sees group messages where it is an admin")
-        await self.set_commands(app.bot)
+        for user_id in self.admins:
+            await self.set_commands(app.bot, user_id)
         self._spawn(self._prune_loop())
         log.info("huginn started as @%s, owner %s, model %s", app.bot.username, self.cfg.owner_id, self.cfg.model)
 
@@ -313,12 +328,13 @@ class Huginn:
             task.cancel()
         if self.github:
             await self.github.close()
-        self.store.close()
+        for admin in self.admins.values():
+            admin.store.close()
 
     async def set_commands(self, bot, user_id: int | None = None) -> None:
         try:
-            if user_id is None or user_id == self.cfg.owner_id:
-                await self.profile.restore_menu(bot)
+            if user_id is None or user_id in self.admins:
+                await self.admins[user_id or self.cfg.owner_id].profile.restore_menu(bot)
             else:
                 await bot.set_my_commands(
                     [BotCommand(name, COMMANDS[name]) for name in ("chat", "new", "help")],
@@ -335,7 +351,7 @@ class Huginn:
     async def _prune_loop(self) -> None:
         while True:
             before = int(time.time()) - self.cfg.retention_days * 86400
-            removed = self.store.prune(before)
+            removed = sum(admin.store.prune(before) for admin in self.admins.values())
             for key, conversation in list(self._conversations.items()):
                 if conversation.last_used < before and not conversation.lock.locked():
                     del self._conversations[key]
@@ -354,6 +370,9 @@ class Huginn:
         except Forbidden:
             log.warning("cannot message the owner; they need to open the bot and press Start")
             return None
+
+    async def notify_admins(self, bot, text: str) -> None:
+        await asyncio.gather(*(admin.dm(bot, text, parse_mode=ParseMode.HTML) for admin in self.admins.values()))
 
     async def _try_delete(self, msg: Message) -> None:
         try:
@@ -389,29 +408,29 @@ class Huginn:
         old, new = change.old_chat_member.status, change.new_chat_member.status
         title = chat.title or str(chat.id)
         if new in PRESENT and old in GONE:
-            if change.from_user.id == self.cfg.owner_id:
-                self.store.enable_chat(chat.id, title)
+            if change.from_user.id in self.admins:
+                self.groups.enable_chat(chat.id, title)
                 warning = await self.privacy_warning(context.bot, chat.id)
-                await self.dm(context.bot, f"已加入「{esc(title)}」，开始记录之后的消息。{warning}", parse_mode=ParseMode.HTML)
-            elif not self.store.is_enabled(chat.id):
+                await self.admins[change.from_user.id].dm(context.bot, f"已加入「{esc(title)}」，开始记录之后的消息。{warning}", parse_mode=ParseMode.HTML)
+            elif not self.groups.is_enabled(chat.id):
                 who = change.from_user.full_name
                 log.info("left chat %s (%s): added by %s (%s)", chat.id, title, who, change.from_user.id)
                 try:
                     await context.bot.leave_chat(chat.id)
                 except TelegramError as e:
                     log.warning("could not leave chat %s: %s", chat.id, e)
-                await self.dm(context.bot, f"有人（{esc(who)}，ID {change.from_user.id}）把我拉进了「{esc(title)}」，已经自动退出。", parse_mode=ParseMode.HTML)
+                await self.notify_admins(context.bot, f"有人（{esc(who)}，ID {change.from_user.id}）把我拉进了「{esc(title)}」，已经自动退出。")
         elif new in PRESENT:
-            if self.store.is_enabled(chat.id):
-                self.store.set_title(chat.id, title)
-        elif new in GONE and self.store.is_enabled(chat.id):
-            self.store.disable_chat(chat.id)
-            await self.dm(context.bot, f"我已经不在「{esc(title)}」里了，停止记录。", parse_mode=ParseMode.HTML)
+            if self.groups.is_enabled(chat.id):
+                self.groups.set_title(chat.id, title)
+        elif new in GONE and self.groups.is_enabled(chat.id):
+            self.groups.disable_chat(chat.id)
+            await self.notify_admins(context.bot, f"我已经不在「{esc(title)}」里了，停止记录。")
 
     async def on_migrate(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
-        if msg.migrate_to_chat_id and self.store.chat_title(msg.chat_id) is not None:
-            self.store.migrate_chat(msg.chat_id, msg.migrate_to_chat_id)
+        if msg.migrate_to_chat_id and self.groups.chat_title(msg.chat_id) is not None:
+            self.groups.migrate_chat(msg.chat_id, msg.migrate_to_chat_id)
             log.info("chat %s became supergroup %s", msg.chat_id, msg.migrate_to_chat_id)
 
     async def on_group_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -424,26 +443,26 @@ class Huginn:
                 if update.message:  # never re-run a prompt on edit
                     await self.chat(msg, question)
                 return
-        if not self.store.is_enabled(msg.chat_id):
+        if not self.groups.is_enabled(msg.chat_id):
             return
         text = message_text(msg)
         if text is None:
             return
         reply = reply_target(msg)
         line = ChatLine(msg.message_id, int(msg.date.timestamp()), sender_key(msg), reply.message_id if reply else None, text)
-        self.store.add_message(msg.chat_id, line, topic_id(msg))
+        self.groups.add_message(msg.chat_id, line, topic_id(msg))
 
     async def cmd_enable(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat = update.effective_chat
         await self._try_delete(update.effective_message)
-        self.store.enable_chat(chat.id, chat.title or str(chat.id))
+        self.groups.enable_chat(chat.id, chat.title or str(chat.id))
         warning = await self.privacy_warning(context.bot, chat.id)
         await self.dm(context.bot, f"开始记录「{esc(chat.title)}」。{warning}", parse_mode=ParseMode.HTML)
 
     async def cmd_disable(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat = update.effective_chat
         await self._try_delete(update.effective_message)
-        self.store.disable_chat(chat.id)
+        self.groups.disable_chat(chat.id)
         await self.dm(context.bot, f"停止记录「{esc(chat.title)}」。已经记下的消息会按保留期自动删除。", parse_mode=ParseMode.HTML)
 
     # AI chat
@@ -457,8 +476,9 @@ class Huginn:
 
     async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
-        if owner_private(msg, self.cfg.owner_id):
-            self.profile.forget_photo(topic_id(msg))
+        admin = self.admins.get(msg.from_user.id)
+        if admin and owner_private(msg, admin.cfg.owner_id):
+            admin.profile.forget_photo(topic_id(msg))
         conversation = self.conversation(msg)
         async with conversation.lock:
             conversation.turns.clear()
@@ -467,7 +487,8 @@ class Huginn:
     async def cmd_chat(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
         # Only the command is ASCII. Keep line breaks and indentation in the question.
-        await self.chat(msg, msg.text[msg.entities[0].length :].strip())
+        admin = self.admins.get(msg.from_user.id, self)
+        await admin.chat(msg, msg.text[msg.entities[0].length :].strip())
 
     async def chat(self, msg: Message, question: str) -> None:
         if not question:
@@ -503,14 +524,14 @@ class Huginn:
         msg = update.effective_message
         if msg.text.startswith("/start"):
             await self.set_commands(context.bot, msg.from_user.id)
-        help_text = HELP.format(default=self.cfg.default_count) if msg.from_user.id == self.cfg.owner_id else CHAT_HELP
+        help_text = HELP.format(default=self.cfg.default_count) if msg.from_user.id in self.admins else CHAT_HELP
         await msg.reply_text(help_text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
 
     # owner commands
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines = ["<b>记录中的群</b>"]
-        chats = self.store.enabled_chats()
+        chats = self.groups.enabled_chats()
         for chat in chats:
             since = f"，最早 {fmt_time(chat.oldest, self.cfg)}" if chat.oldest else ""
             lines.append(f"• {esc(chat.title)}：{chat.count} 条{since}")
@@ -539,7 +560,7 @@ class Huginn:
             await self._summarize_from_private(msg, context, arg)
             return
         await self._try_delete(msg)
-        if not self.store.is_enabled(chat.id):
+        if not self.groups.is_enabled(chat.id):
             await self.dm(context.bot, f"「{esc(chat.title)}」还没开始记录，先在群里发 /enable。", parse_mode=ParseMode.HTML)
             return
         try:
@@ -561,9 +582,9 @@ class Huginn:
         except SpecError as e:
             await msg.reply_text(str(e))
             return
-        chats = self.store.enabled_chats()
+        chats = self.groups.enabled_chats()
         if not chats:
-            await msg.reply_text("还没有在记录的群，收件箱也是空的。\n• 你本人把我拉进群后，我会开始记录群消息\n• 或者把要总结的消息转发给我，再发 /s")
+            await msg.reply_text("还没有在记录的群，收件箱也是空的。\n• 任一授权管理员把我拉进群后，我会开始记录群消息\n• 或者把要总结的消息转发给我，再发 /s")
             return
         if len(chats) == 1:
             await self.summarize_chat(context.bot, chats[0].chat_id, rng)
@@ -577,8 +598,8 @@ class Huginn:
     # summarizing
 
     async def summarize_chat(self, bot, chat_id: int, rng: Range, thread_id: int | None = None) -> None:
-        title = self.store.chat_title(chat_id) or str(chat_id)
-        lines = self.store.fetch_messages(chat_id, rng, thread_id)
+        title = self.groups.chat_title(chat_id) or str(chat_id)
+        lines = self.groups.fetch_messages(chat_id, rng, thread_id)
         if not lines:
             await self.dm(bot, f"「{esc(title)}」{esc(rng.label)}没有记录到消息。", parse_mode=ParseMode.HTML)
             return
@@ -706,9 +727,13 @@ class Huginn:
 
     async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
-        if query.from_user.id != self.cfg.owner_id:
+        admin = self.admins.get(query.from_user.id)
+        if not admin or not query.message or query.message.chat.id != query.from_user.id:
             await query.answer()
             return
+        await admin.handle_callback(query, context)
+
+    async def handle_callback(self, query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE) -> None:
         kind, _, rest = (query.data or "").partition(":")
         if kind == "p":
             await self.profile.callback(query, rest)

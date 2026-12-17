@@ -125,3 +125,49 @@ def test_guest_cannot_manage_or_inject_into_owner_inbox_or_drafts(chat):
             assert len(chat.calls["setMyName"]) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("chat", [GUEST], indirect=True)
+def test_equal_admin_access_and_separate_private_state(chat):
+    async def run():
+        async with chat.app:
+            owner = chat.bot.cfg.owner_id
+            second = chat.bot.admins[GUEST]
+            assert second.cfg.admin_ids == chat.bot.cfg.admin_ids == {owner, GUEST}
+            for user in (owner, GUEST):
+                await chat.send("/start", user=user)
+                menu = chat.calls["setMyCommands"][-1].parameters
+                assert menu["scope"]["chat_id"] == user
+                assert "profile" in [c["command"] for c in menu["commands"]]
+                await chat.send("/chat 你好", user=user)
+                assert chat.create.await_args.kwargs["tools"]
+                await chat.send("你好", user=user)
+                assert chat.create.await_args.kwargs["tools"]
+                await chat.send("/profile", user=user)
+                assert "/setname" in chat.sent[-1]["text"]
+                await chat.send(str(user), user=user, forward_origin=FORWARD)
+            await chat.send("/clear", user=GUEST)
+            assert second.store.inbox_count() == 0
+            assert chat.bot.store.inbox_count() == 1
+            await chat.send("/setname 渡鸦", user=GUEST)
+            preview = chat.messages[-1]
+            await chat.click(preview, user=owner)
+            assert not chat.calls["setMyName"]
+            await chat.click(preview, user=GUEST)
+            assert len(chat.calls["setMyName"]) == 1
+            await chat.send("/enable", -9, user=GUEST)
+            assert chat.bot.store.is_enabled(-9) and chat.sent[-1]["chat_id"] == GUEST
+            await chat.send("/s", -9, user=GUEST)
+            assert chat.sent[-1]["chat_id"] == GUEST and "没有记录" in chat.sent[-1]["text"]
+            await chat.send("/disable", -9, user=owner)
+            assert not second.groups.is_enabled(-9)
+            for admin in (chat.bot, second):
+                db = admin.store
+                d = db.add_draft(db.add_job("s", "m"), "t", "b", [])
+                await admin.send_draft(chat.app.bot, d)
+                assert chat.sent[-1]["chat_id"] == admin.cfg.owner_id
+            await chat.click(user=GUEST, column=2)
+            assert second.store.get_draft(1).status == "cancelled"
+            assert chat.bot.store.get_draft(1).status == "pending"
+
+    asyncio.run(run())

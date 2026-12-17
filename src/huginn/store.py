@@ -82,13 +82,20 @@ class Draft:
 
 class Store:
     def __init__(self, path: Path | str):
-        if str(path) != ":memory:":
+        self.path = str(path)
+        if self.path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+
+    def for_admin(self, user_id: int) -> Store:
+        """Private inbox, jobs and drafts. The original account keeps its existing database."""
+        if self.path == ":memory:":
+            return Store(":memory:")
+        return Store(f"{self.path}.admin-{user_id}.db")
 
     def close(self) -> None:
         self.db.close()

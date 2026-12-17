@@ -23,7 +23,9 @@ BOT = {"id": 999, "is_bot": True, "first_name": "Huginn", "username": "HuginnBot
 def chat(monkeypatch, request):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "999:fake")
     monkeypatch.setenv("TELEGRAM_OWNER_ID", str(OWNER))
-    monkeypatch.setenv("TELEGRAM_CHAT_USER_IDS", getattr(request, "param", ""))
+    param = getattr(request, "param", "")
+    monkeypatch.setenv("TELEGRAM_CHAT_USER_IDS", param if isinstance(param, str) else "")
+    monkeypatch.setenv("TELEGRAM_ADMIN_IDS", str(param) if isinstance(param, int) else "")
     monkeypatch.setenv("OPENAI_API_KEY", "fake")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     sent, errors, messages = [], [], []
@@ -54,7 +56,7 @@ def chat(monkeypatch, request):
                 raise result
         else:
             assert api in {
-                "sendChatAction", "setMessageReaction", "answerCallbackQuery", "editMessageReplyMarkup",
+                "deleteMessage", "editMessageText", "sendChatAction", "setMessageReaction", "answerCallbackQuery", "editMessageReplyMarkup",
                 "setMyName", "setMyShortDescription", "setMyDescription", "setMyProfilePhoto",
                 "removeMyProfilePhoto", "setMyCommands", "leaveChat",
             }
@@ -106,4 +108,5 @@ def chat(monkeypatch, request):
 
     yield SimpleNamespace(app=app, bot=bot, send=send, sent=sent, create=create, generate=generate,
                           click=click, messages=messages, calls=calls, results=results)
-    bot.store.close()
+    for admin in bot.admins.values():
+        admin.store.close()
