@@ -1,10 +1,19 @@
 # huginn
 
-Telegram 机器人：记录 ArkClash 用户群的消息，用 OpenAI 总结，整理成 issue 草稿，确认后建到 [VOD-Studio/ArkClash](https://github.com/VOD-Studio/ArkClash)。只有配置的那一个 Telegram 账号能使用。
+Huginn 支持在 Telegram 私聊和群聊里与 AI 对话，也能记录 ArkClash 用户群的消息，用 OpenAI 总结，整理成 issue 草稿，确认后建到 [VOD-Studio/ArkClash](https://github.com/VOD-Studio/ArkClash)。只有 `TELEGRAM_OWNER_ID` 指定的一个账号能使用。
 
 名字来自奥丁的渡鸦 Huginn（思想），和 [munin](https://github.com/VOD-Studio/munin) 是一对。
 
 ## 怎么用
+
+### AI 聊天
+
+- 私聊直接发文字，或发送 `/chat 帮我解释一下这段代码`。转发消息仍然进收件箱，回复 issue 草稿仍然用于修改草稿。
+- 群里用 `@机器人用户名 问题`、`/chat 问题` 或直接回复机器人的消息来提问。**回答在原群、原话题公开可见**。开启隐私模式时可以用 `/chat@机器人用户名 问题`。
+- 私聊、每个群和每个话题各自保留最近至多 12 轮问答，超出 `HUGINN_CHUNK_CHARS` 时会丢弃最早的整轮问答。发 `/new` 清空当前对话的上下文，不会删除 Telegram 消息或清空收件箱。
+- 请用指定账号本人发言。其他成员、匿名管理员和以频道身份发送的消息都无法触发 AI 聊天或重置上下文。群里的 `/disable` 只关闭群消息记录。
+
+### 总结和 issue
 
 - **群聊**：你本人把机器人拉进群后，它开始记录之后的消息（Telegram 不给机器人读历史记录）。别人拉它进群会自动退出。
   - `/s`：总结最近 200 条。`/s 300` 指定条数，`/s 6h`、`/s 2d` 按时间。
@@ -17,6 +26,8 @@ Telegram 机器人：记录 ArkClash 用户群的消息，用 OpenAI 总结，�
 机器人需要关闭隐私模式才能看到普通群消息：在 @BotFather 里 `/setprivacy` → Disable，然后把机器人移出群再拉回来。也可以把它设成群管理员。
 
 ## 隐私
+
+AI 聊天只把当前问题和同一对话的历史问答发给模型，不会自动读取群记录、收件箱或附件。问答会经过打码，仅在内存中保留，服务重启后清空。
 
 仓库是公开的，所以：
 

@@ -12,6 +12,10 @@ from .config import Config
 from .redact import redact
 from .transcript import chunk_entries
 
+CHAT = """你是 Huginn，VOD-Studio 的 AI 助手。和用户自然对话，直接回答问题，默认使用中文。
+回复会作为 Telegram 纯文本发送。你只能看到当前对话，无法读取其他群消息、附件或操作 GitHub。
+不要猜测或还原已打码的信息。"""
+
 CONTEXT = """你是 Huginn，VOD-Studio 的助手，帮维护者整理 ArkClash 用户群里的反馈。ArkClash 是运行在 HarmonyOS（鸿蒙）上的 Clash 代理客户端，GitHub 仓库是 VOD-Studio/ArkClash。
 
 聊天记录每行的格式是 `#消息号 [月-日 时:分] 发言人 回复#消息号: 内容`。发言人已经换成"用户1""用户2"这样的代号，"维护者"是仓库维护者本人。[IP]、[订阅链接]、[节点链接]、[已打码] 等是已经打过码的内容。[图片]、[文件 …] 表示对方发了附件，你看不到附件内容。"""
@@ -113,7 +117,9 @@ class Summarizer:
         self.analyze_prompt = ANALYZE.format(context=CONTEXT, rules=rules)
         self.revise_prompt = REVISE.format(context=CONTEXT, rules=rules)
 
-    async def _call(self, instructions: str, text: str, schema: dict | None = None, name: str = "") -> str:
+    async def _call(
+        self, instructions: str, text: str | list[dict[str, str]], schema: dict | None = None, name: str = ""
+    ) -> str:
         kwargs: dict = {
             "model": self.cfg.model,
             "instructions": instructions,
@@ -127,9 +133,17 @@ class Summarizer:
         if resp.status != "completed":
             reason = getattr(resp.incomplete_details, "reason", None)
             raise LLMError(f"模型没有完成输出（{resp.status}{'，' + reason if reason else ''}）")
-        if not resp.output_text:
+        if not resp.output_text or not resp.output_text.strip():
             raise LLMError("模型返回了空内容")
         return resp.output_text
+
+    async def chat(self, history: list[tuple[str, str]], question: str) -> str:
+        messages = []
+        for user, assistant in history:
+            messages.append({"role": "user", "content": user})
+            messages.append({"role": "assistant", "content": assistant})
+        messages.append({"role": "user", "content": question})
+        return (await self._call(CHAT, messages)).strip()
 
     def _clean(self, raw: dict) -> IssueDraft:
         labels = [label for label in dict.fromkeys(raw.get("labels", [])) if label in self.cfg.labels]

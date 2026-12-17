@@ -1,4 +1,4 @@
-"""The Telegram side: recording groups, the owner's commands and the draft buttons."""
+"""Telegram handlers for AI chat, recording groups, summaries and draft buttons."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ import html
 import logging
 import sys
 import time
-from dataclasses import replace
+from collections import defaultdict, deque
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from telegram import (
@@ -19,13 +20,14 @@ from telegram import (
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Message,
+    MessageEntity,
     MessageOriginChannel,
     MessageOriginChat,
     MessageOriginHiddenUser,
     MessageOriginUser,
     Update,
 )
-from telegram.constants import ChatMemberStatus, ChatType, ParseMode, ReactionEmoji
+from telegram.constants import ChatAction, ChatMemberStatus, ChatType, ParseMode, ReactionEmoji
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
@@ -41,6 +43,7 @@ from telegram.ext import (
 from .config import Config, ConfigError
 from .github import GitHub
 from .llm import Summarizer
+from .redact import redact
 from .spec import Range, SpecError, parse_range
 from .store import Draft, Store
 from .transcript import ChatLine, build_entries
@@ -60,6 +63,10 @@ STATUS_TEXT = {
 
 HELP = """<b>Huginn</b> 只听你一个人的。
 
+<b>AI 聊天</b>
+私聊直接发文字。群里 @我、回复我的消息，或发 /chat 问题，我会在原群公开回复。
+私聊、各群和各话题分别记住最近的对话。/new 清空当前对话上下文。
+
 <b>群聊</b>
 你本人把我拉进群后，我就开始记录之后的群消息（Telegram 不给机器人看历史记录）。别人拉我进群我会自动退出。
 • /s — 总结最近 {default} 条
@@ -74,6 +81,52 @@ HELP = """<b>Huginn</b> 只听你一个人的。
 总结后，每个值得建 issue 的问题会单独发一条草稿，可以 ✅ 创建、🔄 重新生成或 ✖️ 取消。<b>回复草稿</b>写修改意见，我会照着改。
 
 /status 查看状态。"""
+
+
+@dataclass
+class Conversation:
+    # Updates are concurrent. A follow-up must see the previous answer, even on a slow request.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    turns: deque[tuple[str, str]] = field(default_factory=lambda: deque(maxlen=12))
+    last_used: float = field(default_factory=time.time)
+
+    def remember(self, question: str, answer: str, limit: int) -> None:
+        self.last_used = time.time()
+        self.turns.append((question, answer))
+        size = sum(len(q) + len(a) for q, a in self.turns)
+        while self.turns and size > limit:
+            q, a = self.turns.popleft()
+            size -= len(q) + len(a)
+
+
+def topic_id(msg: Message) -> int | None:
+    # Ordinary reply chains can also have a thread ID, but share the main chat.
+    return msg.message_thread_id if msg.is_topic_message else None
+
+
+def reply_target(msg: Message) -> Message | None:
+    reply = msg.reply_to_message
+    if reply and reply.message_id == topic_id(msg):
+        return None  # the implicit reply to the topic root
+    return reply
+
+
+def group_question(msg: Message, bot) -> str | None:
+    """Only an explicit mention or a reply to us addresses the bot in a group."""
+    mentions = [
+        entity for entity, name in msg.parse_entities([MessageEntity.MENTION]).items()
+        if name.lower() == f"@{bot.username}".lower()
+    ]
+    if not mentions:
+        reply = reply_target(msg)
+        if reply and reply.from_user and reply.from_user.id == bot.id:
+            return msg.text.strip()
+        return None
+    # Telegram entity offsets are in UTF-16 units. Remove only our own mentions.
+    text = msg.text.encode("utf-16-le")
+    for entity in reversed(mentions):
+        text = text[: 2 * entity.offset] + text[2 * (entity.offset + entity.length) :]
+    return text.decode("utf-16-le").strip()
 
 
 def esc(text: object) -> str:
@@ -184,6 +237,8 @@ class Huginn:
         self.llm = llm or Summarizer(cfg)
         self.github = github or (GitHub(cfg.github_token, cfg.github_repo) if cfg.github_token else None)
         self._tasks: set[asyncio.Task] = set()
+        self._owner = filters.User(user_id=cfg.owner_id) & ~filters.SenderChat.ALL
+        self._conversations: dict[tuple[int, int | None], Conversation] = defaultdict(Conversation)
 
     # wiring
 
@@ -196,10 +251,13 @@ class Huginn:
             .post_shutdown(self._post_shutdown)
             .build()
         )
-        owner = filters.User(user_id=self.cfg.owner_id) & filters.UpdateType.MESSAGE
+        incoming = self._owner & filters.UpdateType.MESSAGE
+        owner = incoming & ~filters.FORWARDED
         private = filters.ChatType.PRIVATE
         groups = filters.ChatType.GROUPS
         app.add_handler(ChatMemberHandler(self.on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+        app.add_handler(CommandHandler("chat", self.cmd_chat, filters=owner & (private | groups)))
+        app.add_handler(CommandHandler("new", self.cmd_new, filters=owner & (private | groups)))
         app.add_handler(CommandHandler(["s", "summarize"], self.cmd_summarize, filters=owner))
         app.add_handler(CommandHandler("enable", self.cmd_enable, filters=owner & groups))
         app.add_handler(CommandHandler("disable", self.cmd_disable, filters=owner & groups))
@@ -207,7 +265,8 @@ class Huginn:
         app.add_handler(CommandHandler("clear", self.cmd_clear, filters=owner & private))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=owner & private))
         app.add_handler(CallbackQueryHandler(self.on_callback))
-        app.add_handler(MessageHandler(owner & private & ~filters.COMMAND, self.on_private))
+        # A forwarded command is inbox material, never an instruction to the bot.
+        app.add_handler(MessageHandler(incoming & private & (~filters.COMMAND | filters.FORWARDED), self.on_private))
         # Recording runs in its own group so it sees messages the handlers above also matched.
         app.add_handler(MessageHandler(groups & filters.StatusUpdate.MIGRATE, self.on_migrate), group=1)
         app.add_handler(MessageHandler(groups & ~filters.COMMAND & ~filters.StatusUpdate.ALL, self.on_group_message), group=1)
@@ -236,6 +295,8 @@ class Huginn:
         try:
             await bot.set_my_commands(
                 [
+                    BotCommand("chat", "向 AI 提问"),
+                    BotCommand("new", "开始新对话"),
                     BotCommand("s", "总结群聊或收件箱"),
                     BotCommand("status", "查看状态"),
                     BotCommand("clear", "清空收件箱"),
@@ -253,7 +314,11 @@ class Huginn:
 
     async def _prune_loop(self) -> None:
         while True:
-            removed = self.store.prune(int(time.time()) - self.cfg.retention_days * 86400)
+            before = int(time.time()) - self.cfg.retention_days * 86400
+            removed = self.store.prune(before)
+            for key, conversation in list(self._conversations.items()):
+                if conversation.last_used < before and not conversation.lock.locked():
+                    del self._conversations[key]
             if removed:
                 log.info("pruned %d rows older than %d days", removed, self.cfg.retention_days)
             await asyncio.sleep(6 * 3600)
@@ -331,16 +396,22 @@ class Huginn:
 
     async def on_group_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
-        if msg is None or not self.store.is_enabled(msg.chat_id):
+        if msg is None:
+            return
+        if msg.text and msg.forward_origin is None and self._owner.check_update(update):
+            question = group_question(msg, context.bot)
+            if question is not None:
+                if update.message:  # never re-run a prompt on edit
+                    await self.chat(msg, question)
+                return
+        if not self.store.is_enabled(msg.chat_id):
             return
         text = message_text(msg)
         if text is None:
             return
-        reply = msg.reply_to_message
-        if reply is not None and msg.is_topic_message and reply.message_id == msg.message_thread_id:
-            reply = None  # every message in a topic "replies" to the topic's first message
+        reply = reply_target(msg)
         line = ChatLine(msg.message_id, int(msg.date.timestamp()), sender_key(msg), reply.message_id if reply else None, text)
-        self.store.add_message(msg.chat_id, line, msg.message_thread_id if msg.is_topic_message else None)
+        self.store.add_message(msg.chat_id, line, topic_id(msg))
 
     async def cmd_enable(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat = update.effective_chat
@@ -354,6 +425,44 @@ class Huginn:
         await self._try_delete(update.effective_message)
         self.store.disable_chat(chat.id)
         await self.dm(context.bot, f"停止记录「{esc(chat.title)}」。已经记下的消息会按保留期自动删除。", parse_mode=ParseMode.HTML)
+
+    # AI chat
+
+    def conversation(self, msg: Message) -> Conversation:
+        return self._conversations[msg.chat_id, topic_id(msg)]
+
+    async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        conversation = self.conversation(msg)
+        async with conversation.lock:
+            conversation.turns.clear()
+            await msg.reply_text("已开始新对话。")
+
+    async def cmd_chat(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        # Only the command is ASCII. Keep line breaks and indentation in the question.
+        await self.chat(msg, msg.text[msg.entities[0].length :].strip())
+
+    async def chat(self, msg: Message, question: str) -> None:
+        if not question:
+            await msg.reply_text("请写上问题，例如 /chat 你能做什么？")
+            return
+        conversation = self.conversation(msg)
+        async with conversation.lock:
+            try:
+                await msg.get_bot().send_chat_action(msg.chat_id, ChatAction.TYPING, message_thread_id=topic_id(msg))
+            except TelegramError:
+                pass
+            question = redact(question)
+            try:
+                answer = redact(await self.llm.chat(list(conversation.turns), question))
+            except Exception as e:
+                log.warning("AI chat failed (%s)", type(e).__name__)
+                await msg.reply_text("AI 暂时无法回答，请稍后再试。")
+                return
+            for part in split_text(answer):
+                await msg.reply_text(part, link_preview_options=NO_PREVIEW)
+            conversation.remember(question, answer, self.cfg.chunk_chars)
 
     # owner commands
 
@@ -403,11 +512,10 @@ class Huginn:
         except SpecError as e:
             await self.dm(context.bot, str(e))
             return
-        reply = msg.reply_to_message
-        if reply is not None and not (msg.is_topic_message and reply.message_id == msg.message_thread_id):
+        reply = reply_target(msg)
+        if reply is not None:
             rng = replace(rng, count=self.cfg.max_count, since=None, from_message_id=reply.message_id, label="从你回复的那条消息起")
-        thread = msg.message_thread_id if msg.is_topic_message else None
-        await self.summarize_chat(context.bot, chat.id, rng, thread)
+        await self.summarize_chat(context.bot, chat.id, rng, topic_id(msg))
 
     async def _summarize_from_private(self, msg: Message, context: ContextTypes.DEFAULT_TYPE, arg: str) -> None:
         if not arg and self.store.inbox_count():
@@ -509,18 +617,21 @@ class Huginn:
             if "not modified" not in str(e).lower():
                 log.warning("could not edit draft %s: %s", draft.id, e)
 
-    # private chat: forwarded messages and feedback on drafts
+    # private chat: draft feedback, AI questions and the inbox
 
     async def on_private(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
         reply = msg.reply_to_message
-        if reply is not None and reply.from_user is not None and reply.from_user.id == context.bot.id:
+        if msg.forward_origin is None and reply and reply.from_user and reply.from_user.id == context.bot.id:
             draft = self.store.draft_by_message(reply.message_id)
             if draft is not None:
                 feedback = (msg.text or msg.caption or "").strip()
                 if feedback:
                     await self.revise(context.bot, draft.id, feedback)
                 return
+        if msg.forward_origin is None and msg.text:
+            await self.chat(msg, msg.text.strip())
+            return
         text = message_text(msg, mark_forward=False)
         if text is None:
             return
@@ -528,7 +639,7 @@ class Huginn:
         key, date = forward_origin(msg)
         self.store.add_inbox(date, key, text)
         try:
-            await msg.set_reaction(ReactionEmoji.OK_HAND)
+            await msg.set_reaction(ReactionEmoji.OK_HAND_SIGN)
         except TelegramError:
             pass
         if was_empty:
