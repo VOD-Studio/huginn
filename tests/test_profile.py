@@ -65,7 +65,7 @@ def test_profile_tools_never_available_in_groups_forwards_or_edits(chat):
             assert chat.bot.store.inbox_count() == 2 and not chat.calls["getFile"]
             chat.create.return_value = tool("removeavatar")
             await chat.send("/chat 删除头像", -1)
-            assert "tools" not in chat.create.await_args.kwargs
+            assert [t["name"] for t in chat.create.await_args.kwargs["tools"]] == ["draft_issue"]
             for invalid in (tool("setname", 4), tool("exec"), tool("removeavatar", name="arbitrary")):
                 chat.create.return_value = invalid
                 await chat.send("你好")

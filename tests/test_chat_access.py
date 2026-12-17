@@ -36,12 +36,12 @@ def test_private_chat_and_guest_menu(chat):
             await chat.send("/start", user=GUEST)
             menu = chat.calls["setMyCommands"][-1].parameters
             assert menu["scope"] == {"type": "chat", "chat_id": GUEST}
-            assert [c["command"] for c in menu["commands"]] == ["chat", "new", "help"]
+            assert [c["command"] for c in menu["commands"]] == ["chat", "new", "issue", "help"]
             assert "/profile" not in chat.sent[-1]["text"] and "/chat" in chat.sent[-1]["text"]
             await chat.send("来自管理员")
-            assert chat.create.await_args.kwargs["tools"]
+            assert [t["name"] for t in chat.create.await_args.kwargs["tools"]] == ["bot_profile", "draft_issue"]
             await chat.send("来自聊天用户", user=GUEST)
-            assert "tools" not in chat.create.await_args.kwargs
+            assert [t["name"] for t in chat.create.await_args.kwargs["tools"]] == ["draft_issue"]
             assert chat.create.await_args.kwargs["input"] == [{"role": "user", "content": "来自聊天用户"}]
             await chat.send("/chat 追问", user=GUEST)
             assert chat.create.await_args.kwargs["input"][0]["content"] == "来自聊天用户"
@@ -63,7 +63,7 @@ def test_concurrent_users_in_same_group_topic_have_separate_history(chat):
         started, release = asyncio.Event(), asyncio.Event()
 
         async def slow(**kwargs):
-            assert "tools" not in kwargs
+            assert [t["name"] for t in kwargs["tools"]] == ["draft_issue"]
             if kwargs["input"][-1]["content"] == "第一问":
                 started.set()
                 await release.wait()
@@ -101,7 +101,7 @@ def test_guest_cannot_manage_or_inject_into_owner_inbox_or_drafts(chat):
             draft = store.add_draft(store.add_job("s", "m"), "t", "b", [])
             store.set_draft_message(draft.id, 1234)
             chat.bot.revise = AsyncMock()
-            for command in (*PROFILE_COMMANDS, "status", "s", "summarize", "issue", "clear"):
+            for command in (*PROFILE_COMMANDS, "status", "s", "summarize", "clear"):
                 await chat.send("/" + command, user=GUEST)
             await chat.send("/disable", -1, user=GUEST)
             await chat.send("/enable", -2, user=GUEST)
@@ -123,7 +123,8 @@ def test_guest_cannot_manage_or_inject_into_owner_inbox_or_drafts(chat):
             await chat.send(None, user=GUEST, caption="用这张当头像", photo=[
                 {"file_id": "file", "file_unique_id": "unique", "width": 800, "height": 800}
             ])
-            assert chat.create.await_count == 1 and "tools" not in chat.create.await_args.kwargs
+            assert chat.create.await_count == 1
+            assert [t["name"] for t in chat.create.await_args.kwargs["tools"]] == ["draft_issue"]
             assert not chat.calls["setMyProfilePhoto"] and not chat.bot.profile.pending
             assert store.is_enabled(-1) and not store.is_enabled(-2)
             assert [m.text for m in store.inbox()] == ["owner"]

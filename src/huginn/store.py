@@ -57,7 +57,10 @@ CREATE TABLE IF NOT EXISTS drafts (
     labels TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     issue_url TEXT,
-    tg_message_id INTEGER
+    tg_message_id INTEGER,
+    tg_chat_id INTEGER,
+    tg_thread_id INTEGER,
+    creator_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS drafts_by_message ON drafts (tg_message_id);
 """
@@ -81,6 +84,9 @@ class Draft:
     status: str
     issue_url: str | None
     tg_message_id: int | None
+    tg_chat_id: int | None = None
+    tg_thread_id: int | None = None
+    creator_id: int | None = None
 
 
 class Store:
@@ -96,10 +102,19 @@ class Store:
         self._migrate()
 
     def _migrate(self) -> None:
-        for table, column in (("messages", "image_file_id"), ("inbox", "image_file_id"), ("jobs", "images")):
+        migrations = (
+            ("messages", "image_file_id", "TEXT"),
+            ("inbox", "image_file_id", "TEXT"),
+            ("jobs", "images", "TEXT"),
+            ("drafts", "tg_chat_id", "INTEGER"),
+            ("drafts", "tg_thread_id", "INTEGER"),
+            ("drafts", "creator_id", "INTEGER"),
+        )
+        for table, column, col_type in migrations:
             cols = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
-                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS drafts_by_chat_message ON drafts (tg_chat_id, tg_message_id)")
 
     def for_admin(self, user_id: int) -> Store:
         """Private inbox, jobs and drafts. The original account keeps its existing database."""
@@ -160,6 +175,7 @@ class Store:
             self.db.execute("UPDATE chats SET chat_id = ? WHERE chat_id = ?", (new_id, old_id))
             self.db.execute("UPDATE OR IGNORE messages SET chat_id = ? WHERE chat_id = ?", (new_id, old_id))
             self.db.execute("DELETE FROM messages WHERE chat_id = ?", (old_id,))
+            self.db.execute("UPDATE drafts SET tg_chat_id = ? WHERE tg_chat_id = ?", (new_id, old_id))
 
     # group messages
 
@@ -236,10 +252,21 @@ class Store:
             return []
         return [(int(mid), str(fid)) for mid, fid in json.loads(row["images"])]
 
-    def add_draft(self, job_id: int, title: str, body: str, labels: list[str]) -> Draft:
+    def add_draft(
+        self,
+        job_id: int,
+        title: str,
+        body: str,
+        labels: list[str],
+        *,
+        tg_chat_id: int | None = None,
+        tg_thread_id: int | None = None,
+        creator_id: int | None = None,
+    ) -> Draft:
         cur = self.db.execute(
-            "INSERT INTO drafts (job_id, created_at, title, body, labels) VALUES (?, ?, ?, ?, ?)",
-            (job_id, int(time.time()), title, body, json.dumps(labels)),
+            "INSERT INTO drafts (job_id, created_at, title, body, labels, tg_chat_id, tg_thread_id, creator_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (job_id, int(time.time()), title, body, json.dumps(labels), tg_chat_id, tg_thread_id, creator_id),
         )
         return self.get_draft(cur.lastrowid)
 
@@ -249,13 +276,32 @@ class Store:
         return Draft(
             row["id"], row["job_id"], row["title"], row["body"], json.loads(row["labels"]),
             row["status"], row["issue_url"], row["tg_message_id"],
+            row["tg_chat_id"], row["tg_thread_id"], row["creator_id"],
         )
 
     def get_draft(self, draft_id: int) -> Draft | None:
         return self._draft(self.db.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone())
 
-    def draft_by_message(self, tg_message_id: int) -> Draft | None:
-        return self._draft(self.db.execute("SELECT * FROM drafts WHERE tg_message_id = ?", (tg_message_id,)).fetchone())
+    def draft_by_message(
+        self,
+        tg_message_id: int,
+        *,
+        tg_chat_id: int | None = None,
+        include_legacy: bool = False,
+    ) -> Draft | None:
+        if tg_chat_id is None:
+            row = self.db.execute("SELECT * FROM drafts WHERE tg_message_id = ?", (tg_message_id,)).fetchone()
+        elif include_legacy:
+            row = self.db.execute(
+                "SELECT * FROM drafts WHERE tg_message_id = ? AND (tg_chat_id = ? OR tg_chat_id IS NULL)",
+                (tg_message_id, tg_chat_id),
+            ).fetchone()
+        else:
+            row = self.db.execute(
+                "SELECT * FROM drafts WHERE tg_message_id = ? AND tg_chat_id = ?",
+                (tg_message_id, tg_chat_id),
+            ).fetchone()
+        return self._draft(row)
 
     def set_draft_message(self, draft_id: int, tg_message_id: int) -> None:
         self.db.execute("UPDATE drafts SET tg_message_id = ? WHERE id = ?", (tg_message_id, draft_id))

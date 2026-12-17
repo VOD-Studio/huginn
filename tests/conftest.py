@@ -24,8 +24,14 @@ def chat(monkeypatch, request):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "999:fake")
     monkeypatch.setenv("TELEGRAM_OWNER_ID", str(OWNER))
     param = getattr(request, "param", "")
-    monkeypatch.setenv("TELEGRAM_CHAT_USER_IDS", param if isinstance(param, str) else "")
-    monkeypatch.setenv("TELEGRAM_ADMIN_IDS", str(param) if isinstance(param, int) else "")
+    if isinstance(param, dict):
+        chat_users = str(param.get("chat_users", ""))
+        admins = str(param.get("admins", ""))
+    else:
+        chat_users = param if isinstance(param, str) else ""
+        admins = str(param) if isinstance(param, int) else ""
+    monkeypatch.setenv("TELEGRAM_CHAT_USER_IDS", chat_users)
+    monkeypatch.setenv("TELEGRAM_ADMIN_IDS", admins)
     monkeypatch.setenv("OPENAI_API_KEY", "fake")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     sent, errors, messages = [], [], []
@@ -57,9 +63,12 @@ def chat(monkeypatch, request):
         elif api in ("sendMessage", "sendPhoto"):
             data = request_data.parameters
             sent.append(data)
-            result = {"message_id": next(ids), "date": 200, "chat": {"id": data["chat_id"], "type": "private"},
+            chat_type = "supergroup" if int(data["chat_id"]) < 0 else "private"
+            result = {"message_id": next(ids), "date": 200, "chat": {"id": data["chat_id"], "type": chat_type},
                       "from": BOT, "text": data.get("text"), "caption": data.get("caption"),
                       "reply_markup": data.get("reply_markup")}
+            if data.get("message_thread_id") is not None:
+                result.update(is_topic_message=True, message_thread_id=data["message_thread_id"])
             messages.append(result)
         elif api in results:
             result = results[api]

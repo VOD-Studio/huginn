@@ -1,4 +1,4 @@
-"""Direct issue drafting from admin private chat (natural language tool and /issue command)."""
+"""Direct issue drafting in private and group chats (natural language tool and /issue command)."""
 
 import asyncio
 import io
@@ -10,10 +10,20 @@ import pytest
 from PIL import Image
 from telegram.error import BadRequest
 
+from huginn.spec import Range
+
 OWNER = 42
 GUEST = 8_000_000_001
+GUEST2 = 8_000_000_002
+ADMIN2 = 8_000_000_003
+STRANGER = 123
 EXTRA = pytest.mark.parametrize("chat", [str(GUEST)], indirect=True)
 SECOND_ADMIN = pytest.mark.parametrize("chat", [GUEST], indirect=True)
+TEAM = pytest.mark.parametrize(
+    "chat",
+    [{"chat_users": f"{GUEST},{GUEST2}", "admins": str(ADMIN2)}],
+    indirect=True,
+)
 FORWARD = {"type": "user", "date": 100, "sender_user": {"id": 3, "is_bot": False, "first_name": "User"}}
 
 
@@ -195,27 +205,23 @@ def test_issue_command_text_reply_album_and_errors(chat):
     asyncio.run(run())
 
 
-def test_draft_issue_rejects_invalid_tool_payloads_and_non_private_sources(chat):
+def test_draft_issue_rejects_invalid_tool_payloads_and_unauthorized_sources(chat):
     async def run():
         async with chat.app:
-            # Group, edits, channels and unauthorized users cannot run /issue.
-            await chat.send("/issue 群里", -1)
-            await chat.send("/issue 陌生人", user=123)
+            # Unauthorized users, edits, channels, anonymous group admins and forwards cannot run /issue.
+            await chat.send("/issue 陌生人", user=STRANGER)
+            await chat.send("/issue 群陌生人", -1, user=STRANGER)
             await chat.send("/issue 编辑", edit=True)
+            await chat.send("/issue 群编辑", -1, edit=True)
             await chat.send("/issue 频道", sender_chat={"type": "channel", "id": -10})
+            await chat.send("/issue 匿名管理员", -1, sender_chat={"type": "supergroup", "id": -1})
+            await chat.send("/issue 群转发", -1, forward_origin=FORWARD)
             assert not chat.sent and not chat.create.await_count
 
-            # Forwarded /issue text or photo enters inbox instead of drafting.
+            # Forwarded /issue text or photo in admin private chat enters inbox instead of drafting.
             await chat.send("/issue 转发命令", forward_origin=FORWARD)
             await chat.send(None, photo=photo("fwd"), caption="/issue 转发图", forward_origin=FORWARD)
             assert chat.bot.store.inbox_count() == 2 and not chat.create.await_count
-
-            # Group chat never exposes draft_issue tool and rejects unexpected tool calls.
-            chat.create.return_value = issue_tool_response()
-            await chat.send("/chat 创建一个 issue", -1)
-            assert "tools" not in chat.create.await_args.kwargs
-            assert "无法" in chat.create.await_args.kwargs["instructions"]
-            assert chat.bot.store.get_draft(1) is None
 
             # Malformed draft_issue tool calls fail gracefully without creating drafts.
             bad_calls = [
@@ -242,20 +248,232 @@ def test_draft_issue_rejects_invalid_tool_payloads_and_non_private_sources(chat)
     asyncio.run(run())
 
 
-@EXTRA
-def test_guest_cannot_use_issue_command_or_tool(chat):
+@TEAM
+def test_group_natural_language_issue_flow_and_permissions(chat):
     async def run():
-        chat.results["test.jpg"] = make_image("green")
+        gh = SimpleNamespace(create_issue=AsyncMock(return_value="https://github.com/VOD-Studio/ArkClash/issues/88"))
+        chat.bot.github = gh
+        chat.results["bug1.jpg"] = make_image("crimson")
+        chat.results["fix1.jpg"] = make_image("gold")
+        chat.bot.store.enable_chat(-1, "绝密内测群名")
         async with chat.app:
-            await chat.send("/issue 访客命令", user=GUEST)
-            await chat.send(None, user=GUEST, photo=photo("g1"), caption="/issue 访客带图")
+            # Unauthorized stranger cannot trigger natural language issue drafting in group.
+            await chat.send("@HuginnBot 创建一个 issue", -1, user=STRANGER, topic=7, mention="@HuginnBot")
             assert not chat.sent and not chat.create.await_count
 
-            chat.create.return_value = issue_tool_response()
-            await chat.send("帮我创建一个 issue", user=GUEST)
-            assert "tools" not in chat.create.await_args.kwargs
-            assert "请稍后再试" in chat.sent[-1]["text"]
-            assert chat.bot.store.get_draft(1) is None
+            # Authorized chat user replies to another member's bug message (text + photo) with @mention.
+            bug_msg = {
+                "message_id": 55, "date": 150, "chat": {"id": -1, "type": "supergroup"},
+                "from": {"id": 777, "first_name": "Member", "is_bot": False},
+                "photo": photo("bug1"), "caption": "Mate 70 开启 TUN 后 8.8.8.8 报错",
+            }
+            chat.create.return_value = issue_tool_response(
+                title="[vpn] TUN 模式报错",
+                body="### 复现步骤与现象\nMate 70 开启 TUN 报错",
+                labels=["bug", "needs-device"],
+            )
+            trigger_mid = await chat.send(
+                "@HuginnBot 把这条整理成 issue",
+                -1, user=GUEST, topic=7, mention="@HuginnBot", reply_to_message=bug_msg,
+            )
+
+            params = chat.create.await_args.kwargs
+            assert [t["name"] for t in params["tools"]] == ["draft_issue"]
+            assert "绝密内测群名" not in str(params)
+            user_parts = params["input"][-1]["content"]
+            assert "Mate 70 开启 TUN 后 [IP] 报错" in user_parts[0]["text"]
+            assert "8.8.8.8" not in user_parts[0]["text"]
+            assert any(p["type"] == "input_image" for p in user_parts)
+
+            # Confirmable draft card is sent in the original group & topic, replying to the trigger message.
+            draft_msg = chat.messages[-1]
+            assert draft_msg["chat"]["id"] == -1
+            assert chat.sent[-1]["message_thread_id"] == 7
+            assert chat.sent[-1]["reply_parameters"]["message_id"] == trigger_mid
+            assert "草稿 #1" in draft_msg["text"] and "仅发起人或管理员可操作" in draft_msg["text"]
+            assert not gh.create_issue.await_count
+
+            draft = chat.bot.store.get_draft(1)
+            assert draft is not None
+            assert (draft.tg_chat_id, draft.tg_thread_id, draft.creator_id) == (-1, 7, GUEST)
+            assert chat.bot.store.job_images(draft.job_id) == [(1, "bug1")]
+            # Bot-directed message was not recorded as ordinary group chatter.
+            recorded = chat.bot.store.fetch_messages(-1, Range(count=10, label=""))
+            assert [m.text for m in recorded] == ["@HuginnBot 创建一个 issue"]
+
+            # Follow-up in the same group/topic knows draft is still awaiting confirmation.
+            chat.create.return_value = SimpleNamespace(status="completed", output_text="还没提交，等确认。")
+            await chat.send("提交了吗？", -1, user=GUEST, topic=7, reply=999)
+            assert "尚未提交到 GitHub" in chat.create.await_args.kwargs["input"][1]["content"]
+
+            # Stranger and another chat user (non-creator, non-admin) cannot click buttons or revise.
+            await chat.click(draft_msg, user=STRANGER, column=0)
+            await chat.click(draft_msg, user=GUEST2, column=0)
+            await chat.click(draft_msg, user=GUEST2, column=1)
+            await chat.click(draft_msg, user=GUEST2, column=2)
+            assert not gh.create_issue.await_count
+            assert chat.bot.store.get_draft(1).status == "pending"
+            assert "只有发起人或管理员" in chat.calls["answerCallbackQuery"][-1].parameters["text"]
+
+            calls_before = chat.create.await_count
+            await chat.send("路人乱改", -1, user=STRANGER, topic=7, reply=draft.tg_message_id)
+            assert chat.create.await_count == calls_before
+            await chat.send("其他成员乱改", -1, user=GUEST2, topic=7, reply=draft.tg_message_id)
+            assert chat.create.await_count == calls_before
+            assert "只有发起人或管理员" in chat.sent[-1]["text"]
+
+            # Any admin (including second admin) can revise the group draft by replying (with photo & PII redaction).
+            chat.create.return_value = issue_json_response(
+                title="[vpn] Mate 70 TUN 报错（已补充日志）",
+                body="### 复现步骤与现象\n已补充截图和日志",
+                labels=["bug", "needs-device"],
+            )
+            revise_mid = await chat.send(
+                None, -1, user=ADMIN2, topic=7,
+                photo=photo("fix1"), caption="补充 1.1.1.1 日志截图", reply=draft.tg_message_id,
+            )
+            revise_parts = chat.create.await_args.kwargs["input"][0]["content"]
+            assert any("[IP] 日志截图" in p.get("text", "") and "1.1.1.1" not in p.get("text", "") for p in revise_parts)
+            assert sum(1 for p in revise_parts if p["type"] == "input_image") == 2
+
+            new_draft_msg = chat.messages[-1]
+            assert new_draft_msg["chat"]["id"] == -1
+            assert chat.sent[-1]["message_thread_id"] == 7
+            assert chat.sent[-1]["reply_parameters"]["message_id"] == revise_mid
+            assert chat.bot.store.get_draft(1).tg_message_id == new_draft_msg["message_id"]
+
+            # Clicking stale button on the superseded draft card is rejected.
+            await chat.click(draft_msg, user=OWNER, column=0)
+            assert not gh.create_issue.await_count
+
+            # Initiator can confirm and submit to GitHub; duplicate clicks are ignored.
+            await chat.click(new_draft_msg, user=GUEST, column=0)
+            await chat.click(new_draft_msg, user=OWNER, column=0)
+            gh.create_issue.assert_awaited_once_with(
+                "[vpn] Mate 70 TUN 报错（已补充日志）",
+                "### 复现步骤与现象\n已补充截图和日志",
+                ["bug", "needs-device"],
+            )
+            assert chat.bot.store.get_draft(1).status == "created"
+            assert "issues/88" in chat.calls["editMessageText"][-1].parameters["text"]
+            assert chat.calls["editMessageText"][-1].parameters["chat_id"] == -1
+
+            # Group GitHub error does not leak internal details into group chat.
+            chat.create.return_value = issue_tool_response(title="[ui] 测试错误隐藏", body="### 需求\n测试")
+            await chat.send("/chat 建一个 issue 测试报错", -1, user=OWNER, topic=7)
+            err_draft_msg = chat.messages[-1]
+            gh.create_issue.side_effect = RuntimeError("secret-token-leak")
+            await chat.click(err_draft_msg, user=ADMIN2, column=0)
+            edit_text = chat.calls["editMessageText"][-1].parameters["text"]
+            assert "创建失败" in edit_text and "secret-token-leak" not in edit_text
+            assert chat.bot.store.get_draft(2).status == "pending"
+            # Admin 2 can cancel Owner's group draft, while Guest 1 cannot.
+            await chat.click(err_draft_msg, user=GUEST, column=2)
+            assert chat.bot.store.get_draft(2).status == "pending"
+            await chat.click(err_draft_msg, user=ADMIN2, column=2)
+            assert chat.bot.store.get_draft(2).status == "cancelled"
+
+    asyncio.run(run())
+
+
+@TEAM
+def test_group_issue_command_album_and_reply(chat):
+    async def run():
+        chat.bot._album_delay = 0.01
+        chat.results["g1.jpg"] = make_image("teal")
+        chat.results["g2.jpg"] = make_image("navy")
+        chat.bot.store.enable_chat(-1, "测试群")
+        async with chat.app:
+            # Empty /issue in group gives usage help in group without calling LLM.
+            await chat.send("/issue", -1, user=GUEST, topic=5)
+            assert not chat.create.await_count
+            assert chat.sent[-1]["chat_id"] == -1 and chat.sent[-1]["message_thread_id"] == 5
+
+            # /issue@HuginnBot text command in group by chat user.
+            chat.create.return_value = issue_json_response(title="[ui] 群命令需求", body="### 需求\n群里直接提的")
+            await chat.send("/issue@HuginnBot 群里直接提个需求 8.8.8.8", -1, user=GUEST, topic=5)
+            assert "[IP]" in chat.create.await_args.kwargs["input"] and "8.8.8.8" not in chat.create.await_args.kwargs["input"]
+            d1_msg = chat.messages[-1]
+            assert d1_msg["chat"]["id"] == -1
+            assert chat.sent[-1]["message_thread_id"] == 5
+            d1 = chat.bot.store.get_draft(1)
+            assert d1 is not None and (d1.tg_chat_id, d1.tg_thread_id, d1.creator_id) == (-1, 5, GUEST)
+
+            # Single photo with /issue caption in group (and edited /issue caption ignored).
+            await chat.send(None, -1, user=ADMIN2, photo=photo("g1"), caption="/issue 编辑忽略", edit=True)
+            assert chat.create.await_count == 1
+            await chat.send(None, -1, user=ADMIN2, photo=photo("g1"), caption="/issue@HuginnBot 单图问题")
+            assert chat.create.await_count == 2
+            assert chat.bot.store.job_images(chat.bot.store.get_draft(2).job_id) == [(1, "g1")]
+
+            # Photo album with /issue caption in group attaches all images and isn't recorded.
+            await asyncio.gather(
+                chat.send(None, -1, user=GUEST, photo=photo("g1"), caption="/issue 相册对比", media_group_id="grp-iss"),
+                chat.send(None, -1, user=GUEST, photo=photo("g2"), media_group_id="grp-iss"),
+            )
+            parts = chat.create.await_args.kwargs["input"][0]["content"]
+            assert sum(1 for p in parts if p["type"] == "input_image") == 2
+            assert chat.bot.store.job_images(chat.bot.store.get_draft(3).job_id) == [(1, "g1"), (2, "g2")]
+            assert not chat.bot.store.fetch_messages(-1, Range(count=10, label=""))
+
+            # Regen button works in group for admin/initiator and stays in original group/topic.
+            chat.create.return_value = issue_json_response(title="[ui] 群命令需求（重写）", body="### 需求\n更清晰")
+            await chat.click(d1_msg, user=OWNER, column=1)
+            assert chat.bot.store.get_draft(1).title == "[ui] 群命令需求（重写）"
+            assert chat.messages[-1]["chat"]["id"] == -1
+            assert chat.sent[-1]["message_thread_id"] == 5
+
+    asyncio.run(run())
+
+
+@EXTRA
+def test_guest_private_chat_issue_drafting_and_owner_isolation(chat):
+    async def run():
+        gh = SimpleNamespace(create_issue=AsyncMock(return_value="https://github.com/VOD-Studio/ArkClash/issues/91"))
+        chat.bot.github = gh
+        chat.results["dm1.jpg"] = make_image("green")
+        async with chat.app:
+            # Owner has an existing private draft #1.
+            chat.create.return_value = issue_tool_response(title="[ui] 管理员私聊草稿", body="### 需求\n私密")
+            await chat.send("建一个 issue", user=OWNER)
+            owner_draft_msg = chat.messages[-1]
+            assert owner_draft_msg["chat"]["id"] == OWNER
+
+            # Guest can draft via natural language in private chat (no bot_profile tool!).
+            chat.create.return_value = issue_tool_response(title="[ui] 访客私聊草稿", body="### 需求\n访客需求")
+            await chat.send("帮我创建一个 issue，优化首页卡片", user=GUEST)
+            assert [t["name"] for t in chat.create.await_args.kwargs["tools"]] == ["draft_issue"]
+            guest_draft_msg = chat.messages[-1]
+            assert guest_draft_msg["chat"]["id"] == GUEST
+            guest_draft = chat.bot.store.get_draft(2)
+            assert guest_draft is not None and (guest_draft.tg_chat_id, guest_draft.creator_id) == (GUEST, GUEST)
+
+            # Guest can revise their own private draft by replying with text or photo.
+            chat.create.return_value = issue_json_response(title="[ui] 访客私聊草稿（修订）", body="### 需求\n带截图")
+            await chat.send(None, user=GUEST, photo=photo("dm1"), caption="补充截图", reply=guest_draft.tg_message_id)
+            revised_msg = chat.messages[-1]
+            assert revised_msg["chat"]["id"] == GUEST
+            assert chat.bot.store.get_draft(2).title == "[ui] 访客私聊草稿（修订）"
+
+            # Owner cannot click Guest's private draft; Guest cannot click Owner's private draft even with forged data.
+            await chat.click(revised_msg, user=OWNER, column=0)
+            await chat.click(revised_msg, user=GUEST, data="d:1:create")
+            await chat.click(owner_draft_msg, user=GUEST, column=0)
+            assert not gh.create_issue.await_count
+            assert chat.bot.store.get_draft(1).status == "pending"
+
+            # Guest confirms their own private draft -> submits to GitHub.
+            await chat.click(revised_msg, user=GUEST, column=0)
+            gh.create_issue.assert_awaited_once_with("[ui] 访客私聊草稿（修订）", "### 需求\n带截图", ["enhancement"])
+            assert chat.bot.store.get_draft(2).status == "created"
+
+            # Guest can also use /issue (text and photo caption) in private chat.
+            chat.create.return_value = issue_json_response(title="[docs] 访客命令", body="### 需求\n说明")
+            await chat.send("/issue 补充使用文档", user=GUEST)
+            assert chat.messages[-1]["chat"]["id"] == GUEST
+            await chat.send(None, user=GUEST, photo=photo("dm1"), caption="/issue 带图文档")
+            assert chat.messages[-1]["chat"]["id"] == GUEST
+            assert chat.bot.store.job_images(chat.bot.store.get_draft(4).job_id) == [(1, "dm1")]
 
     asyncio.run(run())
 

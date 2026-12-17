@@ -171,7 +171,7 @@ def test_group_chat_image_triggers_and_reply_to_other_users_photo(chat):
             await chat.send(None, -1, user=GUEST, photo=photo("g1"), caption="@HuginnBot 帮我看下", mention="@HuginnBot")
             assert chat.create.await_args.kwargs["input"][-1]["content"][0]["text"] == "帮我看下"
             assert chat.create.await_args.kwargs["input"][-1]["content"][1]["type"] == "input_image"
-            assert "tools" not in chat.create.await_args.kwargs
+            assert [t["name"] for t in chat.create.await_args.kwargs["tools"]] == ["draft_issue"]
 
             await chat.send(None, -1, user=GUEST, photo=photo("g2"), caption="/chat@HuginnBot")
             assert chat.create.await_args.kwargs["input"][-1]["content"][0]["text"] == "请看这张图片。"
