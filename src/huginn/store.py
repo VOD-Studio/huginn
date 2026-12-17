@@ -12,6 +12,10 @@ from .spec import Range
 from .transcript import ChatLine
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS command_menus (
+    owner_id INTEGER PRIMARY KEY,
+    commands TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chats (
     chat_id INTEGER PRIMARY KEY,
     title TEXT NOT NULL DEFAULT '',
@@ -88,6 +92,18 @@ class Store:
 
     def close(self) -> None:
         self.db.close()
+
+    def command_menu(self, owner_id: int) -> list[str] | None:
+        row = self.db.execute("SELECT commands FROM command_menus WHERE owner_id = ?", (owner_id,)).fetchone()
+        return json.loads(row["commands"]) if row else None
+
+    def set_command_menu(self, owner_id: int, commands: list[str] | None) -> None:
+        if commands is None:
+            self.db.execute("DELETE FROM command_menus WHERE owner_id = ?", (owner_id,))
+        else:
+            self.db.execute(
+                "INSERT OR REPLACE INTO command_menus VALUES (?, ?)", (owner_id, json.dumps(commands))
+            )
 
     # chats
 

@@ -3,18 +3,47 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from dataclasses import dataclass
 
 from openai import AsyncOpenAI
+from openai.types.responses import Response
 
 from .config import Config
+from .profile import COMMANDS, PROFILE_COMMANDS, ProfileRequest
 from .redact import redact
 from .transcript import chunk_entries
 
-CHAT = """你是 Huginn，VOD-Studio 的 AI 助手。和用户自然对话，直接回答问题，默认使用中文。
-回复会作为 Telegram 纯文本发送。你只能看到当前对话，无法读取其他群消息、附件或操作 GitHub。
+CHAT = """你是 Huginn，VOD-Studio 的 AI 助手，可与主人对话、总结群聊、整理 ArkClash issue 草稿。和用户自然对话，直接回答问题，默认使用中文。
+回复会作为 Telegram 纯文本发送。你只能看到当前对话，无法读取其他群消息、附件或在聊天中操作 GitHub。
 不要猜测或还原已打码的信息。"""
+
+PRIVATE = f"""
+你在和主人私聊。只有主人在最新一条消息中明确要求查看或修改你自己的 Telegram 资料、菜单，或要求你退群时才调用 bot_profile。
+Huginn 是项目名。询问当前显示名、简介或头像设置情况时使用 profile 查询实时资料，不能根据历史预览推断操作已执行。
+只是在讨论、举例、引用、询问能力或征求建议时正常回答。不能改 @用户名。所有更改都要主人点按钮确认，不要声称已生效。
+按主人要求撰写并设置时，直接把拟好的内容放进 value。一次只提议一个操作。
+setname 显示名最多 64 字，setbio 个人简介最多 120 字，setdescription 空聊天欢迎介绍最多 512 字。后两项用 - 清空。
+setavatar 使用主人提供的图片，removeavatar 删除头像。只有明确要求绘制或生成头像时才用 genavatar，value 是画面描述。
+menu 查看菜单时 value 留空，恢复默认填 reset，调整时用空格分隔完整的命令列表，可选 {" ".join(COMMANDS)}。
+profile 查看当前资料，leave 由主人在 Telegram 选群。其他无需文本参数的操作 value 填空字符串。"""
+
+PROFILE_TOOL = {
+    "type": "function",
+    "name": "bot_profile",
+    "description": "在主人私聊中显示资料或发送待确认的机器人管理操作，不直接修改。",
+    "strict": True,
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": list(PROFILE_COMMANDS)},
+            "value": {"type": "string"},
+        },
+        "required": ["action", "value"],
+        "additionalProperties": False,
+    },
+}
 
 CONTEXT = """你是 Huginn，VOD-Studio 的助手，帮维护者整理 ArkClash 用户群里的反馈。ArkClash 是运行在 HarmonyOS（鸿蒙）上的 Clash 代理客户端，GitHub 仓库是 VOD-Studio/ArkClash。
 
@@ -117,9 +146,10 @@ class Summarizer:
         self.analyze_prompt = ANALYZE.format(context=CONTEXT, rules=rules)
         self.revise_prompt = REVISE.format(context=CONTEXT, rules=rules)
 
-    async def _call(
-        self, instructions: str, text: str | list[dict[str, str]], schema: dict | None = None, name: str = ""
-    ) -> str:
+    async def _response(
+        self, instructions: str, text: str | list[dict[str, str]], schema: dict | None = None, name: str = "",
+        *, private: bool = False,
+    ) -> Response:
         kwargs: dict = {
             "model": self.cfg.model,
             "instructions": instructions,
@@ -129,21 +159,56 @@ class Summarizer:
         }
         if schema is not None:
             kwargs["text"] = {"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}}
+        if private:
+            kwargs.update(tools=[PROFILE_TOOL], parallel_tool_calls=False)
         resp = await self.client.responses.create(**kwargs)
         if resp.status != "completed":
             reason = getattr(resp.incomplete_details, "reason", None)
             raise LLMError(f"模型没有完成输出（{resp.status}{'，' + reason if reason else ''}）")
+        return resp
+
+    @staticmethod
+    def _text(resp: Response) -> str:
         if not resp.output_text or not resp.output_text.strip():
             raise LLMError("模型返回了空内容")
         return resp.output_text
 
-    async def chat(self, history: list[tuple[str, str]], question: str) -> str:
+    async def _call(self, instructions: str, text: str, schema: dict | None = None, name: str = "") -> str:
+        return self._text(await self._response(instructions, text, schema, name))
+
+    async def chat(
+        self, history: list[tuple[str, str]], question: str, *, private: bool = False, has_photo: bool = False
+    ) -> str | ProfileRequest:
         messages = []
         for user, assistant in history:
             messages.append({"role": "user", "content": user})
             messages.append({"role": "assistant", "content": assistant})
         messages.append({"role": "user", "content": question})
-        return (await self._call(CHAT, messages)).strip()
+        instructions = CHAT + (PRIVATE if private else "\n群聊中不能管理机器人资料，请主人私聊操作。")
+        if private and has_photo:
+            instructions += "\n当前有主人提供的图片可用于 setavatar。你看不到图像内容，机器人会在本地处理图片。"
+        resp = await self._response(instructions, messages, private=private)
+        calls = [item for item in getattr(resp, "output", ()) if item.type == "function_call"]
+        if not calls:
+            return self._text(resp).strip()
+        if not private or len(calls) != 1 or calls[0].name != "bot_profile":
+            raise LLMError("无效的工具调用")
+        args = json.loads(calls[0].arguments)
+        if (not isinstance(args, dict) or args.keys() != {"action", "value"}
+                or not all(isinstance(v, str) for v in args.values()) or args["action"] not in PROFILE_COMMANDS):
+            raise LLMError("无效的资料操作")
+        return ProfileRequest(args["action"], redact(args["value"]))
+
+    async def generate_avatar(self, prompt: str) -> bytes:
+        result = await self.client.images.generate(
+            model=self.cfg.image_model,
+            prompt="设计一张正方形的 Telegram 机器人头像，主体居中，适合圆形裁切。\n" + prompt,
+            size="1024x1024",
+            n=1,
+        )
+        if not result.data or not result.data[0].b64_json:
+            raise LLMError("模型没有返回图片")
+        return base64.b64decode(result.data[0].b64_json, validate=True)
 
     def _clean(self, raw: dict) -> IssueDraft:
         labels = [label for label in dict.fromkeys(raw.get("labels", [])) if label in self.cfg.labels]

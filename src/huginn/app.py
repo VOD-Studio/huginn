@@ -12,9 +12,8 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
+from openai import OpenAIError
 from telegram import (
-    BotCommand,
-    BotCommandScopeChat,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -27,7 +26,13 @@ from telegram import (
     MessageOriginUser,
     Update,
 )
-from telegram.constants import ChatAction, ChatMemberStatus, ChatType, ParseMode, ReactionEmoji
+from telegram.constants import (
+    ChatAction,
+    ChatMemberStatus,
+    ChatType,
+    ParseMode,
+    ReactionEmoji,
+)
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
@@ -43,6 +48,13 @@ from telegram.ext import (
 from .config import Config, ConfigError
 from .github import GitHub
 from .llm import Summarizer
+from .profile import (
+    PROFILE_COMMANDS,
+    ProfileManager,
+    ProfileRequest,
+    avatar_caption,
+    owner_private,
+)
 from .redact import redact
 from .spec import Range, SpecError, parse_range
 from .store import Draft, Store
@@ -66,6 +78,11 @@ HELP = """<b>Huginn</b> 只听你一个人的。
 <b>AI 聊天</b>
 私聊直接发文字。群里 @我、回复我的消息，或发 /chat 问题，我会在原群公开回复。
 私聊、各群和各话题分别记住最近的对话。/new 清空当前对话上下文。
+
+<b>管理我（仅限私聊）</b>
+/profile 查看资料和操作命令。也可以说「把你的名字改成渡鸦」「给自己写一段简介并设置」。
+回复图片发 /setavatar，或发图片时配文「用这张当头像」。/genavatar 描述生成新头像。
+/menu 调整命令菜单，/leave 选择要退出的群。修改前我会发预览，等你点按钮确认。
 
 <b>群聊</b>
 你本人把我拉进群后，我就开始记录之后的群消息（Telegram 不给机器人看历史记录）。别人拉我进群我会自动退出。
@@ -235,6 +252,7 @@ class Huginn:
         self.cfg = cfg
         self.store = store or Store(cfg.db_path)
         self.llm = llm or Summarizer(cfg)
+        self.profile = ProfileManager(cfg, self.store, self.llm)
         self.github = github or (GitHub(cfg.github_token, cfg.github_repo) if cfg.github_token else None)
         self._tasks: set[asyncio.Task] = set()
         self._owner = filters.User(user_id=cfg.owner_id) & ~filters.SenderChat.ALL
@@ -264,6 +282,7 @@ class Huginn:
         app.add_handler(CommandHandler("status", self.cmd_status, filters=owner & private))
         app.add_handler(CommandHandler("clear", self.cmd_clear, filters=owner & private))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=owner & private))
+        app.add_handler(CommandHandler(list(PROFILE_COMMANDS), self.profile.command, filters=owner & private))
         app.add_handler(CallbackQueryHandler(self.on_callback))
         # A forwarded command is inbox material, never an instruction to the bot.
         app.add_handler(MessageHandler(incoming & private & (~filters.COMMAND | filters.FORWARDED), self.on_private))
@@ -293,17 +312,7 @@ class Huginn:
     async def set_commands(self, bot) -> None:
         """The command menu is shown only in the owner's private chat."""
         try:
-            await bot.set_my_commands(
-                [
-                    BotCommand("chat", "向 AI 提问"),
-                    BotCommand("new", "开始新对话"),
-                    BotCommand("s", "总结群聊或收件箱"),
-                    BotCommand("status", "查看状态"),
-                    BotCommand("clear", "清空收件箱"),
-                    BotCommand("help", "使用说明"),
-                ],
-                scope=BotCommandScopeChat(self.cfg.owner_id),
-            )
+            await self.profile.restore_menu(bot)
         except TelegramError as e:
             log.warning("could not set the command menu (has the owner started the bot?): %s", e)
 
@@ -433,6 +442,8 @@ class Huginn:
 
     async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
+        if owner_private(msg, self.cfg.owner_id):
+            self.profile.forget_photo(topic_id(msg))
         conversation = self.conversation(msg)
         async with conversation.lock:
             conversation.turns.clear()
@@ -447,6 +458,9 @@ class Huginn:
         if not question:
             await msg.reply_text("请写上问题，例如 /chat 你能做什么？")
             return
+        private = owner_private(msg, self.cfg.owner_id)
+        # A newer picture can arrive while the model is thinking.
+        media = self.profile.photo_source(msg) if private else None
         conversation = self.conversation(msg)
         async with conversation.lock:
             try:
@@ -455,13 +469,19 @@ class Huginn:
                 pass
             question = redact(question)
             try:
-                answer = redact(await self.llm.chat(list(conversation.turns), question))
-            except Exception as e:
+                result = await self.llm.chat(
+                    list(conversation.turns), question, private=private, has_photo=media is not None,
+                )
+            except (OpenAIError, RuntimeError, ValueError) as e:
                 log.warning("AI chat failed (%s)", type(e).__name__)
                 await msg.reply_text("AI 暂时无法回答，请稍后再试。")
                 return
-            for part in split_text(answer):
-                await msg.reply_text(part, link_preview_options=NO_PREVIEW)
+            if isinstance(result, ProfileRequest):
+                answer = redact(await self.profile.handle(msg, result, media))
+            else:
+                answer = redact(result)
+                for part in split_text(answer):
+                    await msg.reply_text(part, link_preview_options=NO_PREVIEW)
             conversation.remember(question, answer, self.cfg.chunk_chars)
 
     # owner commands
@@ -632,6 +652,10 @@ class Huginn:
         if msg.forward_origin is None and msg.text:
             await self.chat(msg, msg.text.strip())
             return
+        self.profile.remember_photo(msg)
+        if msg.forward_origin is None and avatar_caption(msg):
+            await self.profile.handle(msg, ProfileRequest("setavatar"), self.profile.photo_source(msg))
+            return
         text = message_text(msg, mark_forward=False)
         if text is None:
             return
@@ -671,7 +695,9 @@ class Huginn:
             await query.answer()
             return
         kind, _, rest = (query.data or "").partition(":")
-        if kind == "g":
+        if kind == "p":
+            await self.profile.callback(query, rest)
+        elif kind == "g":
             chat_id, _, arg = rest.partition(":")
             await query.answer()
             try:

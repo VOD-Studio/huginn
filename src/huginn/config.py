@@ -59,6 +59,7 @@ class Config:
     default_count: int
     max_count: int
     chunk_chars: int
+    image_model: str = "gpt-image-2.5-sunburst"
 
     @classmethod
     def from_env(cls) -> Config:
@@ -73,6 +74,7 @@ class Config:
             openai_api_key=_required("OPENAI_API_KEY"),
             openai_base_url=_str("OPENAI_BASE_URL"),
             model=_str("OPENAI_MODEL", "gpt-6.1-terra"),
+            image_model=_str("OPENAI_IMAGE_MODEL", "gpt-image-2.5-sunburst"),
             reasoning_effort=_str("OPENAI_REASONING_EFFORT", "high"),
             github_token=_str("GITHUB_TOKEN"),
             github_repo=_str("GITHUB_REPO", "VOD-Studio/ArkClash"),
