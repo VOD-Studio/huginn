@@ -14,6 +14,8 @@ from datetime import datetime
 
 from openai import OpenAIError
 from telegram import (
+    BotCommand,
+    BotCommandScopeChat,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -49,6 +51,7 @@ from .config import Config, ConfigError
 from .github import GitHub
 from .llm import Summarizer
 from .profile import (
+    COMMANDS,
     PROFILE_COMMANDS,
     ProfileManager,
     ProfileRequest,
@@ -73,11 +76,11 @@ STATUS_TEXT = {
     "revising": "正在重写",
 }
 
-HELP = """<b>Huginn</b> 只听你一个人的。
+CHAT_HELP = """<b>Huginn · AI 聊天</b>
+私聊直接发文字或用 /chat 提问。群里 @我、回复我的消息，或发 /chat 问题，我会在原群公开回复。
+每个人的对话按私聊、群和话题分开。/new 只清空你在当前对话里的上下文。"""
 
-<b>AI 聊天</b>
-私聊直接发文字。群里 @我、回复我的消息，或发 /chat 问题，我会在原群公开回复。
-私聊、各群和各话题分别记住最近的对话。/new 清空当前对话上下文。
+HELP = CHAT_HELP + """
 
 <b>管理我（仅限私聊）</b>
 /profile 查看资料和操作命令。也可以说「把你的名字改成渡鸦」「给自己写一段简介并设置」。
@@ -255,8 +258,8 @@ class Huginn:
         self.profile = ProfileManager(cfg, self.store, self.llm)
         self.github = github or (GitHub(cfg.github_token, cfg.github_repo) if cfg.github_token else None)
         self._tasks: set[asyncio.Task] = set()
-        self._owner = filters.User(user_id=cfg.owner_id) & ~filters.SenderChat.ALL
-        self._conversations: dict[tuple[int, int | None], Conversation] = defaultdict(Conversation)
+        self._chat_users = filters.User(user_id=cfg.chat_user_ids) & ~filters.SenderChat.ALL
+        self._conversations: dict[tuple[int, int | None, int], Conversation] = defaultdict(Conversation)
 
     # wiring
 
@@ -269,23 +272,26 @@ class Huginn:
             .post_shutdown(self._post_shutdown)
             .build()
         )
-        incoming = self._owner & filters.UpdateType.MESSAGE
+        incoming = filters.User(user_id=self.cfg.owner_id) & ~filters.SenderChat.ALL & filters.UpdateType.MESSAGE
         owner = incoming & ~filters.FORWARDED
+        chat_user = self._chat_users & filters.UpdateType.MESSAGE & ~filters.FORWARDED
         private = filters.ChatType.PRIVATE
         groups = filters.ChatType.GROUPS
         app.add_handler(ChatMemberHandler(self.on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
-        app.add_handler(CommandHandler("chat", self.cmd_chat, filters=owner & (private | groups)))
-        app.add_handler(CommandHandler("new", self.cmd_new, filters=owner & (private | groups)))
+        app.add_handler(CommandHandler("chat", self.cmd_chat, filters=chat_user & (private | groups)))
+        app.add_handler(CommandHandler("new", self.cmd_new, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler(["s", "summarize"], self.cmd_summarize, filters=owner))
         app.add_handler(CommandHandler("enable", self.cmd_enable, filters=owner & groups))
         app.add_handler(CommandHandler("disable", self.cmd_disable, filters=owner & groups))
         app.add_handler(CommandHandler("status", self.cmd_status, filters=owner & private))
         app.add_handler(CommandHandler("clear", self.cmd_clear, filters=owner & private))
-        app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=owner & private))
+        app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=chat_user & private))
         app.add_handler(CommandHandler(list(PROFILE_COMMANDS), self.profile.command, filters=owner & private))
         app.add_handler(CallbackQueryHandler(self.on_callback))
         # A forwarded command is inbox material, never an instruction to the bot.
         app.add_handler(MessageHandler(incoming & private & (~filters.COMMAND | filters.FORWARDED), self.on_private))
+        # Other chat users have no access to draft replies, attachments or the owner's inbox.
+        app.add_handler(MessageHandler(chat_user & private & filters.TEXT & ~filters.COMMAND, self.on_chat_text))
         # Recording runs in its own group so it sees messages the handlers above also matched.
         app.add_handler(MessageHandler(groups & filters.StatusUpdate.MIGRATE, self.on_migrate), group=1)
         app.add_handler(MessageHandler(groups & ~filters.COMMAND & ~filters.StatusUpdate.ALL, self.on_group_message), group=1)
@@ -309,12 +315,17 @@ class Huginn:
             await self.github.close()
         self.store.close()
 
-    async def set_commands(self, bot) -> None:
-        """The command menu is shown only in the owner's private chat."""
+    async def set_commands(self, bot, user_id: int | None = None) -> None:
         try:
-            await self.profile.restore_menu(bot)
+            if user_id is None or user_id == self.cfg.owner_id:
+                await self.profile.restore_menu(bot)
+            else:
+                await bot.set_my_commands(
+                    [BotCommand(name, COMMANDS[name]) for name in ("chat", "new", "help")],
+                    scope=BotCommandScopeChat(user_id),
+                )
         except TelegramError as e:
-            log.warning("could not set the command menu (has the owner started the bot?): %s", e)
+            log.warning("could not set the private command menu (%s)", type(e).__name__)
 
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
@@ -407,7 +418,7 @@ class Huginn:
         msg = update.effective_message
         if msg is None:
             return
-        if msg.text and msg.forward_origin is None and self._owner.check_update(update):
+        if msg.text and msg.forward_origin is None and self._chat_users.check_update(update):
             question = group_question(msg, context.bot)
             if question is not None:
                 if update.message:  # never re-run a prompt on edit
@@ -438,7 +449,11 @@ class Huginn:
     # AI chat
 
     def conversation(self, msg: Message) -> Conversation:
-        return self._conversations[msg.chat_id, topic_id(msg)]
+        return self._conversations[msg.chat_id, topic_id(msg), msg.from_user.id]
+
+    async def on_chat_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        await self.chat(msg, msg.text.strip())
 
     async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
@@ -458,9 +473,9 @@ class Huginn:
         if not question:
             await msg.reply_text("请写上问题，例如 /chat 你能做什么？")
             return
-        private = owner_private(msg, self.cfg.owner_id)
+        allow_profile = owner_private(msg, self.cfg.owner_id)
         # A newer picture can arrive while the model is thinking.
-        media = self.profile.photo_source(msg) if private else None
+        media = self.profile.photo_source(msg) if allow_profile else None
         conversation = self.conversation(msg)
         async with conversation.lock:
             try:
@@ -470,7 +485,7 @@ class Huginn:
             question = redact(question)
             try:
                 result = await self.llm.chat(
-                    list(conversation.turns), question, private=private, has_photo=media is not None,
+                    list(conversation.turns), question, allow_profile=allow_profile, has_photo=media is not None,
                 )
             except (OpenAIError, RuntimeError, ValueError) as e:
                 log.warning("AI chat failed (%s)", type(e).__name__)
@@ -484,14 +499,14 @@ class Huginn:
                     await msg.reply_text(part, link_preview_options=NO_PREVIEW)
             conversation.remember(question, answer, self.cfg.chunk_chars)
 
-    # owner commands
-
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if update.effective_message.text.startswith("/start"):
-            await self.set_commands(context.bot)
-        await update.effective_message.reply_text(
-            HELP.format(default=self.cfg.default_count), parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW
-        )
+        msg = update.effective_message
+        if msg.text.startswith("/start"):
+            await self.set_commands(context.bot, msg.from_user.id)
+        help_text = HELP.format(default=self.cfg.default_count) if msg.from_user.id == self.cfg.owner_id else CHAT_HELP
+        await msg.reply_text(help_text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+
+    # owner commands
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines = ["<b>记录中的群</b>"]

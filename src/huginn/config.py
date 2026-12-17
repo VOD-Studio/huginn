@@ -42,6 +42,18 @@ def _owner_id() -> int:
     return owner
 
 
+def _extra_chat_ids() -> frozenset[int]:
+    ids = set()
+    for entry in (_str("TELEGRAM_CHAT_USER_IDS") or "").split(","):
+        value = entry.strip()
+        if not value:
+            continue
+        if not value.isascii() or not value.isdecimal() or int(value) <= 0:
+            raise ConfigError("TELEGRAM_CHAT_USER_IDS must contain positive Telegram user ids separated by commas")
+        ids.add(int(value))
+    return frozenset(ids)
+
+
 @dataclass(frozen=True)
 class Config:
     bot_token: str
@@ -60,6 +72,11 @@ class Config:
     max_count: int
     chunk_chars: int
     image_model: str = "gpt-image-2.5-sunburst"
+    extra_chat_ids: frozenset[int] = frozenset()
+
+    @property
+    def chat_user_ids(self) -> frozenset[int]:
+        return self.extra_chat_ids | {self.owner_id}
 
     @classmethod
     def from_env(cls) -> Config:
@@ -71,6 +88,7 @@ class Config:
         return cls(
             bot_token=_required("TELEGRAM_BOT_TOKEN"),
             owner_id=_owner_id(),
+            extra_chat_ids=_extra_chat_ids(),
             openai_api_key=_required("OPENAI_API_KEY"),
             openai_base_url=_str("OPENAI_BASE_URL"),
             model=_str("OPENAI_MODEL", "gpt-6.1-terra"),

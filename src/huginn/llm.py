@@ -15,11 +15,11 @@ from .profile import COMMANDS, PROFILE_COMMANDS, ProfileRequest
 from .redact import redact
 from .transcript import chunk_entries
 
-CHAT = """你是 Huginn，VOD-Studio 的 AI 助手，可与主人对话、总结群聊、整理 ArkClash issue 草稿。和用户自然对话，直接回答问题，默认使用中文。
+CHAT = """你是 Huginn，VOD-Studio 的 AI 助手，可与获准的用户对话，帮助管理员总结群聊、整理 ArkClash issue 草稿。和用户自然对话，直接回答问题，默认使用中文。
 回复会作为 Telegram 纯文本发送。你只能看到当前对话，无法读取其他群消息、附件或在聊天中操作 GitHub。
 不要猜测或还原已打码的信息。"""
 
-PRIVATE = f"""
+PROFILE_PROMPT = f"""
 你在和主人私聊。只有主人在最新一条消息中明确要求查看或修改你自己的 Telegram 资料、菜单，或要求你退群时才调用 bot_profile。
 Huginn 是项目名。询问当前显示名、简介或头像设置情况时使用 profile 查询实时资料，不能根据历史预览推断操作已执行。
 只是在讨论、举例、引用、询问能力或征求建议时正常回答。不能改 @用户名。所有更改都要主人点按钮确认，不要声称已生效。
@@ -148,7 +148,7 @@ class Summarizer:
 
     async def _response(
         self, instructions: str, text: str | list[dict[str, str]], schema: dict | None = None, name: str = "",
-        *, private: bool = False,
+        *, allow_profile: bool = False,
     ) -> Response:
         kwargs: dict = {
             "model": self.cfg.model,
@@ -159,7 +159,7 @@ class Summarizer:
         }
         if schema is not None:
             kwargs["text"] = {"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}}
-        if private:
+        if allow_profile:
             kwargs.update(tools=[PROFILE_TOOL], parallel_tool_calls=False)
         resp = await self.client.responses.create(**kwargs)
         if resp.status != "completed":
@@ -177,21 +177,21 @@ class Summarizer:
         return self._text(await self._response(instructions, text, schema, name))
 
     async def chat(
-        self, history: list[tuple[str, str]], question: str, *, private: bool = False, has_photo: bool = False
+        self, history: list[tuple[str, str]], question: str, *, allow_profile: bool = False, has_photo: bool = False
     ) -> str | ProfileRequest:
         messages = []
         for user, assistant in history:
             messages.append({"role": "user", "content": user})
             messages.append({"role": "assistant", "content": assistant})
         messages.append({"role": "user", "content": question})
-        instructions = CHAT + (PRIVATE if private else "\n群聊中不能管理机器人资料，请主人私聊操作。")
-        if private and has_photo:
+        instructions = CHAT + (PROFILE_PROMPT if allow_profile else "\n当前对话仅开放聊天。只有管理员本人私聊时才能管理机器人资料。")
+        if allow_profile and has_photo:
             instructions += "\n当前有主人提供的图片可用于 setavatar。你看不到图像内容，机器人会在本地处理图片。"
-        resp = await self._response(instructions, messages, private=private)
+        resp = await self._response(instructions, messages, allow_profile=allow_profile)
         calls = [item for item in getattr(resp, "output", ()) if item.type == "function_call"]
         if not calls:
             return self._text(resp).strip()
-        if not private or len(calls) != 1 or calls[0].name != "bot_profile":
+        if not allow_profile or len(calls) != 1 or calls[0].name != "bot_profile":
             raise LLMError("无效的工具调用")
         args = json.loads(calls[0].arguments)
         if (not isinstance(args, dict) or args.keys() != {"action", "value"}

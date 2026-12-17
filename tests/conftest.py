@@ -20,9 +20,10 @@ BOT = {"id": 999, "is_bot": True, "first_name": "Huginn", "username": "HuginnBot
 
 
 @pytest.fixture
-def chat(monkeypatch):
+def chat(monkeypatch, request):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "999:fake")
     monkeypatch.setenv("TELEGRAM_OWNER_ID", str(OWNER))
+    monkeypatch.setenv("TELEGRAM_CHAT_USER_IDS", getattr(request, "param", ""))
     monkeypatch.setenv("OPENAI_API_KEY", "fake")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     sent, errors, messages = [], [], []
@@ -35,7 +36,7 @@ def chat(monkeypatch):
         "getFile": {"file_id": "file", "file_unique_id": "unique", "file_path": "photos/test.jpg"},
     }
 
-    async def request(self, url, method, request_data=None, **kw):
+    async def http_request(self, url, method, request_data=None, **kw):
         api = url.rsplit("/", 1)[-1]
         calls[api].append(request_data)
         if api == "test.jpg":
@@ -60,7 +61,7 @@ def chat(monkeypatch):
             result = True
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
-    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+    monkeypatch.setattr(HTTPXRequest, "do_request", http_request)
     cfg = Config.from_env()
     create = AsyncMock(return_value=SimpleNamespace(status="completed", output_text="回答"))
     generate = AsyncMock()
