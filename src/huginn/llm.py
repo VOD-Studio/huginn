@@ -17,7 +17,7 @@ from .redact import redact
 from .transcript import chunk_entries, chunk_message_ids
 
 CHAT = """你是 Huginn，VOD-Studio 的 AI 助手，可与获准的用户对话，帮助管理员总结群聊、整理 ArkClash issue 草稿。和用户自然对话，直接回答问题，默认使用中文。
-回复会作为 Telegram 纯文本发送。你只能看到当前对话中的文字和图片，无法读取其他群消息、非图片附件或在聊天中操作 GitHub。
+回复会作为 Telegram 纯文本发送。你只能看到当前对话中的文字和图片，无法读取其他群消息或非图片附件。
 不要猜测或还原已打码的信息。"""
 
 PROFILE_PROMPT = f"""
@@ -50,6 +50,27 @@ CONTEXT = """你是 Huginn，VOD-Studio 的助手，帮维护者整理 ArkClash 
 
 聊天记录每行的格式是 `#消息号 [月-日 时:分] 发言人 回复#消息号: 内容`。发言人已经换成"用户1""用户2"这样的代号，"维护者"是仓库维护者本人。[IP]、[订阅链接]、[节点链接]、[已打码] 等是已经打过码的内容。[图片] 或图片类 [文件 …] 表示对方发了图片；如果随输入附带了对应消息号的图片，请结合图片中的界面、报错、版本或日志信息进行分析；未附带图片或非图片附件则看不到内容。"""
 
+PRIVACY_RULES = """隐私要求（非常重要）：仓库是公开的，issue 所有人都能看到。issue 的标题和正文里不能出现任何人名、"用户1"这类代号、Telegram 用户名或 ID、群名、手机号、邮箱、公网 IP、节点域名或地址、订阅链接、端口和密码的组合、UUID、token、secret 等凭据。指代用户时写"有用户""两位用户"。附带图片未经过预打码，切勿把图片中出现的昵称、头像、群名、手机号、邮箱、公网 IP、节点名称/域名/地址、订阅链接、凭据等隐私内容抄入 issue；转写日志或报错里有这类内容的，替换成 [已打码]，也不要编造图片链接。"""
+
+ISSUE_CHAT_PROMPT = """
+你还可以在当前管理员私聊中调用 draft_issue，为 {repo}（ArkClash，运行在 HarmonyOS 上的 Clash 代理客户端）生成待确认的 GitHub issue 草稿卡片。
+只有管理员在最新一条消息中明确要求创建、起草或提交 GitHub issue 时才调用 draft_issue。只是在讨论问题、征求建议、询问能力或尚未决定建 issue 时正常回答。
+调用 draft_issue 只会发送草稿预览，等待管理员点击按钮确认后才会提交到 GitHub，不要声称已创建。一次最多提议一个 issue。
+起草 issue 的要求：
+- 标题用中文，格式为 "[范围] 简短描述"。范围用小写英文单词，比如 vpn、subscription、proxy、rule、dns、core、ui、log、build、docs。
+- 正文使用清晰的 Markdown 结构：功能需求或调研任务可按 ### 需求、### 任务（或调研方向）、### 验收标准 组织；bug 可按 ### 设备型号与系统版本、### ArkClash 版本、### 复现步骤与现象、### 日志 组织。不要编造未提及的事实，也不要编造"Telegram 用户群反馈"来源。
+- 标签只能从这些里选：{labels}。bug 用 bug，功能需求/设计/调研用 enhancement；缺关键信息时加 needs-info；需要鸿蒙真机才能验证（内核、NAPI、VPN、系统图标切换等）时加 needs-device。
+- {privacy}"""
+
+DIRECT_ISSUE = """你是 Huginn，VOD-Studio 的助手，正在根据维护者的说明为 {repo}（ArkClash，运行在 HarmonyOS 上的 Clash 代理客户端）起草一条 GitHub issue。
+请结合维护者提供的文字和附带图片（如有），输出结构清晰的中文 issue 草稿。
+- 标题用中文，格式为 "[范围] 简短描述"。范围用小写英文单词，比如 vpn、subscription、proxy、rule、dns、core、ui、log、build、docs。
+- 正文使用清晰的 Markdown 结构：功能需求或调研任务可按 ### 需求、### 任务（或调研方向）、### 验收标准 组织；bug 可按 ### 设备型号与系统版本、### ArkClash 版本、### 复现步骤与现象、### 日志 组织。
+- 只写材料与图片中明确给出或合理拆解的内容，不要编造不存在的设备、版本号、日志或用户群反馈来源。缺少的 bug 环境信息写"未提及"。
+- 标签只能从这些里选：{labels}。bug 用 bug，功能需求/设计/调研用 enhancement；缺关键信息时加 needs-info；需要鸿蒙真机才能验证（内核、NAPI、VPN、系统图标切换等）时加 needs-device。
+
+{privacy}"""
+
 ISSUE_RULES = """issue 的写法：
 - 标题用中文，格式为 "[范围] 简短描述"。范围用小写英文单词，比如 vpn、subscription、proxy、rule、dns、core、ui、log、build、docs。
 - bug 的正文用下面的 Markdown 结构：
@@ -62,12 +83,12 @@ ISSUE_RULES = """issue 的写法：
   ### 需求
   ### 使用场景
   ### 来源
-- 只写聊天里（包括附带图片中）确实出现过的信息，不要编造或猜测。缺少的信息写"未提及"。
+- 只写材料里（包括附带图片中）确实出现过的信息，不要编造或猜测。缺少的信息写"未提及"。
 - "日志"一节只放聊天或截图中原样出现过的报错/日志片段，放进代码块；没有就写"未提及"。
-- "来源"一节写"Telegram 用户群反馈"，再写提到的人数和日期范围，例如"Telegram 用户群反馈，2 位用户提及（12-13 至 12-14）"。
-- 标签只能从这些里选：{labels}。bug 用 bug，功能需求用 enhancement；新 issue 都加 needs-triage；缺设备、版本、复现步骤等关键信息时加 needs-info；需要真机才能验证（内核、NAPI、VPN 相关）时加 needs-device。
+- 来自用户群或转发反馈时，"来源"一节写"Telegram 用户群反馈"，再写提到的人数和日期范围，例如"Telegram 用户群反馈，2 位用户提及（12-13 至 12-14）"。若是维护者私聊直接创建的 issue，不要编造用户群反馈来源，可省略"来源"一节，并按需求、任务/调研方向、验收标准或 bug 结构清晰组织正文。
+- 标签只能从这些里选：{labels}。bug 用 bug，功能需求用 enhancement；用户反馈类新 issue 加 needs-triage；缺设备、版本、复现步骤等关键信息时加 needs-info；需要真机才能验证（内核、NAPI、VPN 相关）时加 needs-device。
 
-隐私要求（非常重要）：仓库是公开的，issue 所有人都能看到。issue 的标题和正文里不能出现任何人名、"用户1"这类代号、Telegram 用户名或 ID、群名、手机号、邮箱、公网 IP、节点域名或地址、订阅链接、端口和密码的组合、UUID、token、secret 等凭据。指代用户时写"有用户""两位用户"。附带图片未经过预打码，切勿把图片中出现的昵称、头像、群名、手机号、邮箱、公网 IP、节点名称/域名/地址、订阅链接、凭据等隐私内容抄入 issue；转写日志或报错里有这类内容的，替换成 [已打码]，也不要编造图片链接。"""
+{privacy}"""
 
 ANALYZE = """{context}
 
@@ -125,6 +146,16 @@ def _issue_schema(labels: tuple[str, ...]) -> dict:
     }
 
 
+def _issue_tool(labels: tuple[str, ...]) -> dict:
+    return {
+        "type": "function",
+        "name": "draft_issue",
+        "description": "在管理员私聊中生成待确认的 GitHub issue 草稿卡片，不直接提交到 GitHub。",
+        "strict": True,
+        "parameters": _issue_schema(labels),
+    }
+
+
 def _analysis_schema(labels: tuple[str, ...]) -> dict:
     return {
         "type": "object",
@@ -167,13 +198,21 @@ class Summarizer:
         self.client = client or AsyncOpenAI(
             api_key=cfg.openai_api_key, base_url=cfg.openai_base_url, timeout=900, max_retries=2
         )
-        rules = ISSUE_RULES.format(labels="、".join(cfg.labels))
+        labels = "、".join(cfg.labels)
+        rules = ISSUE_RULES.format(labels=labels, privacy=PRIVACY_RULES)
         self.analyze_prompt = ANALYZE.format(context=CONTEXT, rules=rules)
         self.revise_prompt = REVISE.format(context=CONTEXT, rules=rules)
+        self.issue_chat_prompt = ISSUE_CHAT_PROMPT.format(
+            repo=cfg.github_repo, labels=labels, privacy=PRIVACY_RULES,
+        )
+        self.direct_issue_prompt = DIRECT_ISSUE.format(
+            repo=cfg.github_repo, labels=labels, privacy=PRIVACY_RULES,
+        )
+        self.issue_tool = _issue_tool(cfg.labels)
 
     async def _response(
         self, instructions: str, text: str | list[dict], schema: dict | None = None, name: str = "",
-        *, allow_profile: bool = False,
+        *, allow_profile: bool = False, allow_issue: bool = False,
     ) -> Response:
         kwargs: dict = {
             "model": self.cfg.model,
@@ -184,8 +223,13 @@ class Summarizer:
         }
         if schema is not None:
             kwargs["text"] = {"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}}
+        tools = []
         if allow_profile:
-            kwargs.update(tools=[PROFILE_TOOL], parallel_tool_calls=False)
+            tools.append(PROFILE_TOOL)
+        if allow_issue:
+            tools.append(self.issue_tool)
+        if tools:
+            kwargs.update(tools=tools, parallel_tool_calls=False)
         resp = await self.client.responses.create(**kwargs)
         if resp.status != "completed":
             reason = getattr(resp.incomplete_details, "reason", None)
@@ -208,8 +252,9 @@ class Summarizer:
         *,
         images: Sequence[str] = (),
         allow_profile: bool = False,
+        allow_issue: bool = False,
         has_photo: bool = False,
-    ) -> str | ProfileRequest:
+    ) -> str | ProfileRequest | IssueDraft:
         messages = []
         for turn in history:
             user, assistant = turn[0], turn[1]
@@ -217,23 +262,69 @@ class Summarizer:
             messages.append(_user_message(user, turn_images))
             messages.append({"role": "assistant", "content": assistant})
         messages.append(_user_message(question, images))
-        instructions = CHAT + (PROFILE_PROMPT if allow_profile else "\n当前对话仅开放聊天。只有管理员本人私聊时才能管理机器人资料。")
+        instructions = CHAT
+        if allow_profile:
+            instructions += PROFILE_PROMPT
+        if allow_issue:
+            instructions += self.issue_chat_prompt
+        if not allow_profile and not allow_issue:
+            instructions += "\n当前对话仅开放聊天，无法管理机器人资料或创建 GitHub issue。只有管理员本人私聊时才能执行这些操作。"
+        elif not allow_profile:
+            instructions += "\n当前对话无法管理机器人资料。"
+        elif not allow_issue:
+            instructions += "\n当前对话无法在聊天中操作 GitHub。"
         if allow_profile and has_photo:
             if images:
                 instructions += "\n当前有主人提供的图片可用于 setavatar（你可以看到图片内容，确认后机器人会在本地裁切并上传）。"
             else:
                 instructions += "\n当前有主人先前提供的图片可用于 setavatar（本地已保留图片引用，确认后机器人会处理并上传）。"
-        resp = await self._response(instructions, messages, allow_profile=allow_profile)
+        resp = await self._response(instructions, messages, allow_profile=allow_profile, allow_issue=allow_issue)
         calls = [item for item in getattr(resp, "output", ()) if item.type == "function_call"]
         if not calls:
             return self._text(resp).strip()
-        if not allow_profile or len(calls) != 1 or calls[0].name != "bot_profile":
+        if len(calls) != 1:
             raise LLMError("无效的工具调用")
-        args = json.loads(calls[0].arguments)
-        if (not isinstance(args, dict) or args.keys() != {"action", "value"}
-                or not all(isinstance(v, str) for v in args.values()) or args["action"] not in PROFILE_COMMANDS):
-            raise LLMError("无效的资料操作")
-        return ProfileRequest(args["action"], redact(args["value"]))
+        call = calls[0]
+        if call.name == "bot_profile":
+            if not allow_profile:
+                raise LLMError("无效的工具调用")
+            args = json.loads(call.arguments)
+            if (not isinstance(args, dict) or args.keys() != {"action", "value"}
+                    or not all(isinstance(v, str) for v in args.values()) or args["action"] not in PROFILE_COMMANDS):
+                raise LLMError("无效的资料操作")
+            return ProfileRequest(args["action"], redact(args["value"]))
+        if call.name == "draft_issue":
+            if not allow_issue:
+                raise LLMError("无效的工具调用")
+            args = json.loads(call.arguments)
+            if (not isinstance(args, dict) or args.keys() != {"title", "body", "labels"}
+                    or not isinstance(args["title"], str) or not isinstance(args["body"], str)
+                    or not isinstance(args["labels"], list) or not all(isinstance(v, str) for v in args["labels"])):
+                raise LLMError("无效的 issue 草稿")
+            draft = self._clean(args)
+            if not draft.title or not draft.body:
+                raise LLMError("无效的 issue 草稿")
+            return draft
+        raise LLMError("无效的工具调用")
+
+    async def draft_issue(
+        self,
+        material: str,
+        *,
+        images: Sequence[tuple[str, str]] = (),
+    ) -> IssueDraft:
+        raw = json.loads(
+            await self._call(
+                self.direct_issue_prompt,
+                _labeled_input(material, images),
+                _issue_schema(self.cfg.labels),
+                "issue_draft",
+            )
+        )
+        draft = self._clean(raw)
+        if not draft.title or not draft.body:
+            raise LLMError("模型返回了空草稿")
+        return draft
 
     async def generate_avatar(self, prompt: str) -> bytes:
         result = await self.client.images.generate(

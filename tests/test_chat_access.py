@@ -101,7 +101,7 @@ def test_guest_cannot_manage_or_inject_into_owner_inbox_or_drafts(chat):
             draft = store.add_draft(store.add_job("s", "m"), "t", "b", [])
             store.set_draft_message(draft.id, 1234)
             chat.bot.revise = AsyncMock()
-            for command in (*PROFILE_COMMANDS, "status", "s", "summarize", "clear"):
+            for command in (*PROFILE_COMMANDS, "status", "s", "summarize", "issue", "clear"):
                 await chat.send("/" + command, user=GUEST)
             await chat.send("/disable", -1, user=GUEST)
             await chat.send("/enable", -2, user=GUEST)

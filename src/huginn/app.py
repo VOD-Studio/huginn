@@ -53,7 +53,7 @@ from telegram.ext import (
 
 from .config import Config, ConfigError
 from .github import GitHub
-from .llm import Summarizer
+from .llm import IssueDraft, Summarizer
 from .media import (
     SUMMARY_IMAGE_MAX_SIDE,
     download_image,
@@ -111,7 +111,8 @@ HELP = CHAT_HELP + """
 把任意聊天里的消息多选转发给我，它们会进收件箱，然后发 /s 总结收件箱。/clear 清空收件箱。
 
 <b>草稿</b>
-总结后，每个值得建 issue 的问题会单独发一条草稿，可以 ✅ 创建、🔄 重新生成或 ✖️ 取消。<b>回复草稿</b>写修改意见，我会照着改。
+私聊里可以直接说「创建一个 issue，…」，或发 /issue 需求描述（可附带或回复图片）直接起草；总结群聊和收件箱后也会生成候选草稿。
+每条草稿都可以 ✅ 创建、🔄 重新生成或 ✖️ 取消。<b>回复草稿</b>写修改意见（可附图片），我会照着改。
 
 /status 查看状态。"""
 
@@ -314,6 +315,17 @@ def forward_origin(msg: Message) -> tuple[str, int]:
     return "unknown", date
 
 
+def _chat_issue_material(history: Sequence[tuple[str, str, Sequence[str]]], question: str) -> str:
+    lines = ["来源：维护者私聊直接创建（非用户群反馈）"]
+    if history:
+        lines.append("\n对话上下文：")
+        for user_text, assistant_text, _ in history[-6:]:
+            lines.append(f"维护者：{user_text}")
+            lines.append(f"助手：{assistant_text}")
+    lines.append(f"\n当前需求：\n{question or '[图片]'}")
+    return "\n".join(lines)
+
+
 def render_draft(draft: Draft, note: str = "") -> str:
     """HTML for a draft message. `note` must already be HTML."""
     body = draft.body
@@ -384,6 +396,7 @@ class Huginn:
             incoming = filters.User(user_id=user_id) & ~filters.SenderChat.ALL & filters.UpdateType.MESSAGE
             owner = incoming & ~filters.FORWARDED
             app.add_handler(CommandHandler(["s", "summarize"], admin.cmd_summarize, filters=owner))
+            app.add_handler(CommandHandler("issue", admin.cmd_issue, filters=owner & private))
             app.add_handler(CommandHandler("enable", admin.cmd_enable, filters=owner & groups))
             app.add_handler(CommandHandler("disable", admin.cmd_disable, filters=owner & groups))
             app.add_handler(CommandHandler("status", admin.cmd_status, filters=owner & private))
@@ -626,6 +639,26 @@ class Huginn:
         return self._conversations[msg.chat_id, topic_id(msg), msg.from_user.id]
 
     @staticmethod
+    def _private_album_issue(
+        album: list[Message], bot,
+    ) -> tuple[Message, str, list[PhotoSize | Document]] | None:
+        anchor = None
+        prompts: list[str] = []
+        for item in album:
+            if item.caption:
+                cmd, rest = caption_command(item, bot)
+                if cmd == "issue":
+                    anchor = anchor or item
+                    if rest:
+                        prompts.append(rest)
+                elif anchor is not None and cmd is None:
+                    prompts.append(rest)
+        if anchor is None:
+            return None
+        media = [a for item in album if (a := image_attachment(item))]
+        return anchor, "\n".join(prompts), media
+
+    @staticmethod
     def _private_album_request(
         album: list[Message], bot,
     ) -> tuple[Message, str, list[PhotoSize | Document]] | None:
@@ -690,9 +723,9 @@ class Huginn:
         if not question and not chat_media:
             await msg.reply_text("请写上问题，例如 /chat 你能做什么？")
             return
-        allow_profile = owner_private(msg, self.cfg.owner_id)
+        allow_admin = owner_private(msg, self.cfg.owner_id)
         # A newer picture can arrive while the model is thinking.
-        avatar_media = (chat_media[0] if chat_media else self.profile.photo_source(msg)) if allow_profile else None
+        avatar_media = (chat_media[0] if chat_media else self.profile.photo_source(msg)) if allow_admin else None
         conversation = self.conversation(msg)
         async with conversation.lock:
             try:
@@ -721,7 +754,8 @@ class Huginn:
                     conversation.history(),
                     question,
                     images=encoded_images,
-                    allow_profile=allow_profile,
+                    allow_profile=allow_admin,
+                    allow_issue=allow_admin,
                     has_photo=avatar_media is not None,
                 )
             except (OpenAIError, RuntimeError, ValueError) as e:
@@ -730,12 +764,87 @@ class Huginn:
                 return
             if isinstance(result, ProfileRequest):
                 answer = redact(await self.profile.handle(msg, result, avatar_media, raw_photo=avatar_raw))
+            elif isinstance(result, IssueDraft):
+                image_refs = [(i, item.file_id) for i, item in enumerate(chat_media[:MAX_CHAT_IMAGES], 1)]
+                material = _chat_issue_material(conversation.history(), question)
+                answer = redact(await self._publish_direct_draft(msg.get_bot(), result, material, image_refs))
             else:
                 answer = redact(result)
                 for part in split_text(answer):
                     await msg.reply_text(part, link_preview_options=NO_PREVIEW)
             stored_q = question or ("[图片]" if len(encoded_images) == 1 else f"[{len(encoded_images)}张图片]")
             conversation.remember(stored_q, answer, self.cfg.chunk_chars, images=encoded_images)
+
+    async def cmd_issue(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        prompt = msg.text[msg.entities[0].length :].strip()
+        await self.create_issue_draft(msg, prompt)
+
+    async def create_issue_draft(
+        self, msg: Message, prompt: str, media: list[PhotoSize | Document] | None = None,
+    ) -> None:
+        chat_media = list(media) if media else []
+        reply = reply_target(msg)
+        reply_text = ""
+        if reply:
+            if not chat_media and (reply_media := image_attachment(reply)):
+                chat_media = [reply_media]
+            reply_text = (reply.text or reply.caption or "").strip()
+        if not prompt and not reply_text and not chat_media:
+            await msg.reply_text("请写上 issue 内容，例如 /issue 设计一组新的 App 图标，并调研应用内切换。也可以附带图片或回复消息发送。")
+            return
+        try:
+            await msg.get_bot().send_chat_action(msg.chat_id, ChatAction.TYPING, message_thread_id=topic_id(msg))
+        except TelegramError:
+            pass
+        encoded_images: list[str] = []
+        image_refs: list[tuple[int, str]] = []
+        if chat_media:
+            try:
+                for index, item in enumerate(chat_media[:MAX_CHAT_IMAGES], 1):
+                    raw = await download_image(msg.get_bot(), item.file_id, file_size=item.file_size)
+                    encoded_images.append(await asyncio.to_thread(encode_image_data_url, raw))
+                    image_refs.append((index, item.file_id))
+            except ValueError as e:
+                await msg.reply_text(str(e))
+                return
+            except TelegramError as e:
+                log.warning("issue image download failed (%s)", type(e).__name__)
+                await msg.reply_text("暂时无法从 Telegram 下载图片，请稍后再试。")
+                return
+        parts = ["来源：维护者私聊直接创建（非用户群反馈）"]
+        if reply_text:
+            parts.append(f"引用的消息：\n{redact(reply_text)}")
+        if prompt:
+            parts.append(f"维护者说明：\n{redact(prompt)}")
+        elif chat_media:
+            parts.append("维护者附带了图片，请结合图片内容起草 issue。")
+        material = "\n\n".join(parts)
+        labeled_images = [(f"维护者附带的图片 #{i}：", url) for i, url in enumerate(encoded_images, 1)]
+        try:
+            kwargs = {"images": labeled_images} if labeled_images else {}
+            draft_result = await self.llm.draft_issue(material, **kwargs)
+        except (OpenAIError, RuntimeError, ValueError) as e:
+            log.warning("issue drafting failed (%s)", type(e).__name__)
+            await msg.reply_text("暂时无法生成 issue 草稿，请稍后再试。")
+            return
+        await self._publish_direct_draft(msg.get_bot(), draft_result, material, image_refs)
+
+    async def _publish_direct_draft(
+        self,
+        bot,
+        issue: IssueDraft,
+        material: str,
+        image_refs: list[tuple[int, str]] | None = None,
+    ) -> str:
+        job_id = self.store.add_job("私聊直接创建", material, image_refs or None)
+        draft = self.store.add_draft(job_id, issue.title, issue.body, issue.labels)
+        await self.send_draft(bot, draft)
+        labels = ", ".join(draft.labels) or "无"
+        return (
+            f"已生成 issue 草稿 #{draft.id}（等待点击确认，尚未提交到 GitHub）：\n"
+            f"标题：{draft.title}\n标签：{labels}\n正文：\n{draft.body}"
+        )
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
@@ -902,9 +1011,12 @@ class Huginn:
         return True
 
     async def send_draft(self, bot, draft: Draft) -> None:
+        note = "<i>回复这条消息写修改意见，我会照着改。</i>"
+        if not self.github:
+            note += "\n⚠️ 没配置 GITHUB_TOKEN，暂时不能创建。"
         sent = await self.dm(
             bot,
-            render_draft(draft, "<i>回复这条消息写修改意见，我会照着改。</i>"),
+            render_draft(draft, note),
             parse_mode=ParseMode.HTML,
             reply_markup=draft_keyboard(draft.id),
         )
@@ -956,6 +1068,10 @@ class Huginn:
                 await self.profile.handle(avatar_msg, ProfileRequest("setavatar"), self.profile.photo_source(avatar_msg))
                 return
             self.profile.remember_photo(album[-1])
+            if issue_req := self._private_album_issue(album, context.bot):
+                anchor, prompt, media = issue_req
+                await self.create_issue_draft(anchor, prompt, media=media)
+                return
             req = self._private_album_request(album, context.bot)
             if req is None:
                 return
