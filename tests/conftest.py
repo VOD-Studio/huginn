@@ -41,9 +41,20 @@ def chat(monkeypatch, request):
     async def http_request(self, url, method, request_data=None, **kw):
         api = url.rsplit("/", 1)[-1]
         calls[api].append(request_data)
-        if api == "test.jpg":
-            return 200, results[api]
-        if api in ("sendMessage", "sendPhoto"):
+        if api.endswith(".jpg") and api in results:
+            data = results[api]
+            if isinstance(data, Exception):
+                raise data
+            return 200, data
+        if api == "getFile":
+            if isinstance(results["getFile"], Exception):
+                raise results["getFile"]
+            fid = request_data.parameters["file_id"]
+            if f"{fid}.jpg" in results:
+                result = {"file_id": fid, "file_unique_id": f"u-{fid}", "file_path": f"photos/{fid}.jpg"}
+            else:
+                result = {**results["getFile"], "file_id": fid}
+        elif api in ("sendMessage", "sendPhoto"):
             data = request_data.parameters
             sent.append(data)
             result = {"message_id": next(ids), "date": 200, "chat": {"id": data["chat_id"], "type": "private"},
@@ -86,11 +97,19 @@ def chat(monkeypatch, request):
         sender = {"id": user, "first_name": "User", "is_bot": False}
         mid = next(ids)
         msg = {"message_id": mid, "date": 200, "chat": chat, "from": sender, "text": text, **extra}
+        caption = extra.get("caption")
         if text and text.startswith("/"):
             msg["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
-        elif mention:
+        elif text and mention:
             offset = len(text[:text.index(mention)].encode("utf-16-le")) // 2
             msg["entities"] = [{"type": "mention", "offset": offset, "length": len(mention)}]
+        elif caption and caption.startswith("/"):
+            token = caption.split()[0]
+            cmd_token = "/" + token[1:].split("/", 1)[0]
+            msg["caption_entities"] = [{"type": "bot_command", "offset": 0, "length": len(cmd_token)}]
+        elif caption and mention:
+            offset = len(caption[:caption.index(mention)].encode("utf-16-le")) // 2
+            msg["caption_entities"] = [{"type": "mention", "offset": offset, "length": len(mention)}]
         if reply:
             msg["reply_to_message"] = {"message_id": reply, "date": 150, "chat": chat, "from": BOT, "text": "old"}
         if topic:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from openai import AsyncOpenAI
@@ -13,10 +14,10 @@ from openai.types.responses import Response
 from .config import Config
 from .profile import COMMANDS, PROFILE_COMMANDS, ProfileRequest
 from .redact import redact
-from .transcript import chunk_entries
+from .transcript import chunk_entries, chunk_message_ids
 
 CHAT = """你是 Huginn，VOD-Studio 的 AI 助手，可与获准的用户对话，帮助管理员总结群聊、整理 ArkClash issue 草稿。和用户自然对话，直接回答问题，默认使用中文。
-回复会作为 Telegram 纯文本发送。你只能看到当前对话，无法读取其他群消息、附件或在聊天中操作 GitHub。
+回复会作为 Telegram 纯文本发送。你只能看到当前对话中的文字和图片，无法读取其他群消息、非图片附件或在聊天中操作 GitHub。
 不要猜测或还原已打码的信息。"""
 
 PROFILE_PROMPT = f"""
@@ -47,7 +48,7 @@ PROFILE_TOOL = {
 
 CONTEXT = """你是 Huginn，VOD-Studio 的助手，帮维护者整理 ArkClash 用户群里的反馈。ArkClash 是运行在 HarmonyOS（鸿蒙）上的 Clash 代理客户端，GitHub 仓库是 VOD-Studio/ArkClash。
 
-聊天记录每行的格式是 `#消息号 [月-日 时:分] 发言人 回复#消息号: 内容`。发言人已经换成"用户1""用户2"这样的代号，"维护者"是仓库维护者本人。[IP]、[订阅链接]、[节点链接]、[已打码] 等是已经打过码的内容。[图片]、[文件 …] 表示对方发了附件，你看不到附件内容。"""
+聊天记录每行的格式是 `#消息号 [月-日 时:分] 发言人 回复#消息号: 内容`。发言人已经换成"用户1""用户2"这样的代号，"维护者"是仓库维护者本人。[IP]、[订阅链接]、[节点链接]、[已打码] 等是已经打过码的内容。[图片] 或图片类 [文件 …] 表示对方发了图片；如果随输入附带了对应消息号的图片，请结合图片中的界面、报错、版本或日志信息进行分析；未附带图片或非图片附件则看不到内容。"""
 
 ISSUE_RULES = """issue 的写法：
 - 标题用中文，格式为 "[范围] 简短描述"。范围用小写英文单词，比如 vpn、subscription、proxy、rule、dns、core、ui、log、build、docs。
@@ -61,12 +62,12 @@ ISSUE_RULES = """issue 的写法：
   ### 需求
   ### 使用场景
   ### 来源
-- 只写聊天里确实出现过的信息，不要编造或猜测。缺少的信息写"未提及"。
-- "日志"一节只放聊天里原样出现过的日志片段，放进代码块；没有就写"未提及"。
+- 只写聊天里（包括附带图片中）确实出现过的信息，不要编造或猜测。缺少的信息写"未提及"。
+- "日志"一节只放聊天或截图中原样出现过的报错/日志片段，放进代码块；没有就写"未提及"。
 - "来源"一节写"Telegram 用户群反馈"，再写提到的人数和日期范围，例如"Telegram 用户群反馈，2 位用户提及（12-13 至 12-14）"。
 - 标签只能从这些里选：{labels}。bug 用 bug，功能需求用 enhancement；新 issue 都加 needs-triage；缺设备、版本、复现步骤等关键信息时加 needs-info；需要真机才能验证（内核、NAPI、VPN 相关）时加 needs-device。
 
-隐私要求（非常重要）：仓库是公开的，issue 所有人都能看到。issue 的标题和正文里不能出现任何人名、"用户1"这类代号、Telegram 用户名或 ID、群名、手机号、邮箱、公网 IP、节点域名或地址、订阅链接、端口和密码的组合、UUID、token、secret 等凭据。指代用户时写"有用户""两位用户"。日志里有这类内容的，替换成 [已打码]。"""
+隐私要求（非常重要）：仓库是公开的，issue 所有人都能看到。issue 的标题和正文里不能出现任何人名、"用户1"这类代号、Telegram 用户名或 ID、群名、手机号、邮箱、公网 IP、节点域名或地址、订阅链接、端口和密码的组合、UUID、token、secret 等凭据。指代用户时写"有用户""两位用户"。附带图片未经过预打码，切勿把图片中出现的昵称、头像、群名、手机号、邮箱、公网 IP、节点名称/域名/地址、订阅链接、凭据等隐私内容抄入 issue；转写日志或报错里有这类内容的，替换成 [已打码]，也不要编造图片链接。"""
 
 ANALYZE = """{context}
 
@@ -83,7 +84,7 @@ ANALYZE = """{context}
 NOTES = """{context}
 
 这是一段很长的聊天记录中的第 {index}/{total} 部分，请先提炼成中文笔记，供之后汇总使用。
-保留所有和 ArkClash 有关的问题、需求、复现步骤、设备型号、系统版本、ArkClash 版本、日志片段（原样保留）、提出的人（用代号）、时间和讨论结论。省略闲聊。只输出笔记。"""
+保留所有和 ArkClash 有关的问题、需求、复现步骤、设备型号、系统版本、ArkClash 版本、日志/报错片段（含附带图片中可见的关键信息）、提出的人（用代号）、时间和讨论结论。图片未经过预打码，不要记录图片里的真实人名、昵称、群名、公网 IP、节点域名/地址、订阅链接或凭据，必要时用 [已打码] 替代。省略闲聊。只输出笔记。"""
 
 REVISE = """{context}
 
@@ -136,6 +137,30 @@ def _analysis_schema(labels: tuple[str, ...]) -> dict:
     }
 
 
+def _user_message(text: str, images: Sequence[str] = ()) -> dict:
+    if not images:
+        return {"role": "user", "content": text}
+    prompt = text or ("请看这张图片。" if len(images) == 1 else "请看这些图片。")
+    return {
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": prompt},
+            *({"type": "input_image", "image_url": url, "detail": "auto"} for url in images),
+        ],
+    }
+
+
+def _labeled_input(text: str, images: Sequence[tuple[str, str]] = ()) -> str | list[dict]:
+    if not images:
+        return text
+    content: list[dict] = [{"type": "input_text", "text": text}]
+    for label, url in images:
+        if label:
+            content.append({"type": "input_text", "text": label})
+        content.append({"type": "input_image", "image_url": url, "detail": "auto"})
+    return [{"role": "user", "content": content}]
+
+
 class Summarizer:
     def __init__(self, cfg: Config, client: AsyncOpenAI | None = None):
         self.cfg = cfg
@@ -147,7 +172,7 @@ class Summarizer:
         self.revise_prompt = REVISE.format(context=CONTEXT, rules=rules)
 
     async def _response(
-        self, instructions: str, text: str | list[dict[str, str]], schema: dict | None = None, name: str = "",
+        self, instructions: str, text: str | list[dict], schema: dict | None = None, name: str = "",
         *, allow_profile: bool = False,
     ) -> Response:
         kwargs: dict = {
@@ -173,20 +198,31 @@ class Summarizer:
             raise LLMError("模型返回了空内容")
         return resp.output_text
 
-    async def _call(self, instructions: str, text: str, schema: dict | None = None, name: str = "") -> str:
+    async def _call(self, instructions: str, text: str | list[dict], schema: dict | None = None, name: str = "") -> str:
         return self._text(await self._response(instructions, text, schema, name))
 
     async def chat(
-        self, history: list[tuple[str, str]], question: str, *, allow_profile: bool = False, has_photo: bool = False
+        self,
+        history: Sequence[tuple[str, str] | tuple[str, str, Sequence[str]]],
+        question: str,
+        *,
+        images: Sequence[str] = (),
+        allow_profile: bool = False,
+        has_photo: bool = False,
     ) -> str | ProfileRequest:
         messages = []
-        for user, assistant in history:
-            messages.append({"role": "user", "content": user})
+        for turn in history:
+            user, assistant = turn[0], turn[1]
+            turn_images = turn[2] if len(turn) > 2 else ()
+            messages.append(_user_message(user, turn_images))
             messages.append({"role": "assistant", "content": assistant})
-        messages.append({"role": "user", "content": question})
+        messages.append(_user_message(question, images))
         instructions = CHAT + (PROFILE_PROMPT if allow_profile else "\n当前对话仅开放聊天。只有管理员本人私聊时才能管理机器人资料。")
         if allow_profile and has_photo:
-            instructions += "\n当前有主人提供的图片可用于 setavatar。你看不到图像内容，机器人会在本地处理图片。"
+            if images:
+                instructions += "\n当前有主人提供的图片可用于 setavatar（你可以看到图片内容，确认后机器人会在本地裁切并上传）。"
+            else:
+                instructions += "\n当前有主人先前提供的图片可用于 setavatar（本地已保留图片引用，确认后机器人会处理并上传）。"
         resp = await self._response(instructions, messages, allow_profile=allow_profile)
         calls = [item for item in getattr(resp, "output", ()) if item.type == "function_call"]
         if not calls:
@@ -218,14 +254,31 @@ class Summarizer:
             labels=labels,
         )
 
-    async def analyze(self, entries: list[str], source: str, n_messages: int, n_speakers: int) -> Analysis:
+    async def analyze(
+        self,
+        entries: list[str],
+        source: str,
+        n_messages: int,
+        n_speakers: int,
+        *,
+        images: Sequence[tuple[int, str]] = (),
+    ) -> Analysis:
         chunks = chunk_entries(entries, self.cfg.chunk_chars)
+        final_images: list[tuple[str, str]] = []
         if len(chunks) <= 1:
             header, body = "聊天记录", chunks[0] if chunks else ""
+            final_images = [(f"消息 #{mid} 的图片：", url) for mid, url in images]
         else:
+            def chunk_images(chunk: str) -> list[tuple[str, str]]:
+                ids = chunk_message_ids(chunk)
+                return [(f"消息 #{mid} 的图片：", url) for mid, url in images if mid in ids]
+
             notes = await asyncio.gather(
                 *(
-                    self._call(NOTES.format(context=CONTEXT, index=i + 1, total=len(chunks)), chunk)
+                    self._call(
+                        NOTES.format(context=CONTEXT, index=i + 1, total=len(chunks)),
+                        _labeled_input(chunk, chunk_images(chunk)),
+                    )
                     for i, chunk in enumerate(chunks)
                 )
             )
@@ -233,7 +286,12 @@ class Summarizer:
             body = "\n\n".join(f"【第 {i + 1}/{len(notes)} 段】\n{note}" for i, note in enumerate(notes))
         material = f"来源：{source}\n共 {n_messages} 条消息，{n_speakers} 位发言人。\n\n{header}：\n{body}"
         raw = json.loads(
-            await self._call(self.analyze_prompt, material, _analysis_schema(self.cfg.labels), "chat_analysis")
+            await self._call(
+                self.analyze_prompt,
+                _labeled_input(material, final_images),
+                _analysis_schema(self.cfg.labels),
+                "chat_analysis",
+            )
         )
         return Analysis(
             summary=raw["summary"].strip(),
@@ -241,10 +299,26 @@ class Summarizer:
             material=material,
         )
 
-    async def revise(self, material: str, title: str, body: str, labels: list[str], feedback: str | None) -> IssueDraft:
+    async def revise(
+        self,
+        material: str,
+        title: str,
+        body: str,
+        labels: list[str],
+        feedback: str | None,
+        *,
+        images: Sequence[tuple[str, str]] = (),
+    ) -> IssueDraft:
         request = f"维护者的修改意见：{feedback}" if feedback else "维护者要求重新生成，没有给具体意见。"
         text = (
             f"{material}\n\n----\n当前草稿：\n标题：{title}\n标签：{', '.join(labels) or '无'}\n正文：\n{body}\n\n----\n{request}"
         )
-        raw = json.loads(await self._call(self.revise_prompt, text, _issue_schema(self.cfg.labels), "issue_draft"))
+        raw = json.loads(
+            await self._call(
+                self.revise_prompt,
+                _labeled_input(text, images),
+                _issue_schema(self.cfg.labels),
+                "issue_draft",
+            )
+        )
         return self._clean(raw)

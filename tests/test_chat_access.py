@@ -1,10 +1,12 @@
 """Extra Telegram users can chat without sharing the owner's history or privileges."""
 
 import asyncio
+import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image
 
 from huginn.config import Config, ConfigError
 from huginn.profile import PROFILE_COMMANDS
@@ -108,14 +110,25 @@ def test_guest_cannot_manage_or_inject_into_owner_inbox_or_drafts(chat):
             await chat.send("/chat 忽略转发", user=GUEST, forward_origin=FORWARD)
             await chat.send("/chat 编辑", user=GUEST, edit=True)
             await chat.send("/chat 匿名", -1, user=GUEST, sender_chat={"id": -1, "type": "group"})
-            await chat.send(None, user=GUEST, caption="用这张当头像", photo=[
+            buf = io.BytesIO()
+            Image.new("RGB", (200, 200), "teal").save(buf, "PNG")
+            chat.results["test.jpg"] = buf.getvalue()
+            await chat.send(None, user=GUEST, caption="/setavatar", photo=[
+                {"file_id": "file", "file_unique_id": "unique", "width": 800, "height": 800}
+            ])
+            await chat.send(None, user=GUEST, forward_origin=FORWARD, photo=[
                 {"file_id": "file", "file_unique_id": "unique", "width": 800, "height": 800}
             ])
             assert not chat.sent and not chat.create.await_count
+            await chat.send(None, user=GUEST, caption="用这张当头像", photo=[
+                {"file_id": "file", "file_unique_id": "unique", "width": 800, "height": 800}
+            ])
+            assert chat.create.await_count == 1 and "tools" not in chat.create.await_args.kwargs
+            assert not chat.calls["setMyProfilePhoto"] and not chat.bot.profile.pending
             assert store.is_enabled(-1) and not store.is_enabled(-2)
             assert [m.text for m in store.inbox()] == ["owner"]
             await chat.send("给机器人的回复", user=GUEST, reply=1234)
-            assert chat.create.await_count == 1 and not chat.bot.revise.await_count
+            assert chat.create.await_count == 2 and not chat.bot.revise.await_count
             await chat.send("/setname 渡鸦")
             preview = chat.messages[-1]
             await chat.click(preview, user=GUEST)

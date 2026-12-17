@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS messages (
     sender_key TEXT NOT NULL,
     reply_to INTEGER,
     text TEXT NOT NULL,
+    image_file_id TEXT,
     PRIMARY KEY (chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS messages_by_date ON messages (chat_id, date);
@@ -37,13 +38,15 @@ CREATE TABLE IF NOT EXISTS inbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     date INTEGER NOT NULL,
     sender_key TEXT NOT NULL,
-    text TEXT NOT NULL
+    text TEXT NOT NULL,
+    image_file_id TEXT
 );
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at INTEGER NOT NULL,
     source TEXT NOT NULL,
-    material TEXT NOT NULL
+    material TEXT NOT NULL,
+    images TEXT
 );
 CREATE TABLE IF NOT EXISTS drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -90,6 +93,13 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        for table, column in (("messages", "image_file_id"), ("inbox", "image_file_id"), ("jobs", "images")):
+            cols = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
     def for_admin(self, user_id: int) -> Store:
         """Private inbox, jobs and drafts. The original account keeps its existing database."""
@@ -155,9 +165,9 @@ class Store:
 
     def add_message(self, chat_id: int, line: ChatLine, thread_id: int | None = None) -> None:
         self.db.execute(
-            "INSERT OR REPLACE INTO messages (chat_id, message_id, thread_id, date, sender_key, reply_to, text) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (chat_id, line.message_id, thread_id, line.date, line.sender_key, line.reply_to, line.text),
+            "INSERT OR REPLACE INTO messages (chat_id, message_id, thread_id, date, sender_key, reply_to, text, image_file_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (chat_id, line.message_id, thread_id, line.date, line.sender_key, line.reply_to, line.text, line.image_file_id),
         )
 
     def fetch_messages(self, chat_id: int, rng: Range, thread_id: int | None = None) -> list[ChatLine]:
@@ -174,21 +184,29 @@ class Store:
             args.append(thread_id)
         args.append(rng.count)
         rows = self.db.execute(
-            f"SELECT message_id, date, sender_key, reply_to, text FROM messages WHERE {' AND '.join(where)} "
+            f"SELECT message_id, date, sender_key, reply_to, text, image_file_id FROM messages WHERE {' AND '.join(where)} "
             "ORDER BY date DESC, message_id DESC LIMIT ?",
             args,
         ).fetchall()
-        return [ChatLine(r["message_id"], r["date"], r["sender_key"], r["reply_to"], r["text"]) for r in reversed(rows)]
+        return [
+            ChatLine(r["message_id"], r["date"], r["sender_key"], r["reply_to"], r["text"], r["image_file_id"])
+            for r in reversed(rows)
+        ]
 
     # inbox (messages forwarded to the bot in private)
 
-    def add_inbox(self, date: int, sender_key: str, text: str) -> int:
-        cur = self.db.execute("INSERT INTO inbox (date, sender_key, text) VALUES (?, ?, ?)", (date, sender_key, text))
+    def add_inbox(self, date: int, sender_key: str, text: str, image_file_id: str | None = None) -> int:
+        cur = self.db.execute(
+            "INSERT INTO inbox (date, sender_key, text, image_file_id) VALUES (?, ?, ?, ?)",
+            (date, sender_key, text, image_file_id),
+        )
         return cur.lastrowid
 
     def inbox(self) -> list[ChatLine]:
-        rows = self.db.execute("SELECT id, date, sender_key, text FROM inbox ORDER BY date, id").fetchall()
-        return [ChatLine(r["id"], r["date"], r["sender_key"], None, r["text"]) for r in rows]
+        rows = self.db.execute(
+            "SELECT id, date, sender_key, text, image_file_id FROM inbox ORDER BY date, id"
+        ).fetchall()
+        return [ChatLine(r["id"], r["date"], r["sender_key"], None, r["text"], r["image_file_id"]) for r in rows]
 
     def inbox_count(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM inbox").fetchone()[0]
@@ -200,15 +218,23 @@ class Store:
 
     # jobs and drafts
 
-    def add_job(self, source: str, material: str) -> int:
+    def add_job(self, source: str, material: str, images: list[tuple[int, str]] | None = None) -> int:
+        encoded = json.dumps([[mid, fid] for mid, fid in images]) if images else None
         cur = self.db.execute(
-            "INSERT INTO jobs (created_at, source, material) VALUES (?, ?, ?)", (int(time.time()), source, material)
+            "INSERT INTO jobs (created_at, source, material, images) VALUES (?, ?, ?, ?)",
+            (int(time.time()), source, material, encoded),
         )
         return cur.lastrowid
 
     def job_material(self, job_id: int) -> str:
         row = self.db.execute("SELECT material FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return row["material"] if row else ""
+
+    def job_images(self, job_id: int) -> list[tuple[int, str]]:
+        row = self.db.execute("SELECT images FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row or not row["images"]:
+            return []
+        return [(int(mid), str(fid)) for mid, fid in json.loads(row["images"])]
 
     def add_draft(self, job_id: int, title: str, body: str, labels: list[str]) -> Draft:
         cur = self.db.execute(

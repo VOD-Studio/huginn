@@ -1,3 +1,5 @@
+import sqlite3
+
 from huginn.spec import Range
 from huginn.store import Store
 from huginn.transcript import ChatLine
@@ -71,3 +73,37 @@ def test_prune():
     s.add_inbox(10, "u", "old")
     assert s.prune(500) >= 2
     assert [line.text for line in s.fetch_messages(-1, Range(count=9, label=""))] == ["new"]
+
+
+def test_migrates_legacy_schema_and_persists_image_refs(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE chats (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, added_at INTEGER NOT NULL);
+        CREATE TABLE messages (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, thread_id INTEGER, date INTEGER NOT NULL, sender_key TEXT NOT NULL, reply_to INTEGER, text TEXT NOT NULL, PRIMARY KEY (chat_id, message_id));
+        CREATE TABLE inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, date INTEGER NOT NULL, sender_key TEXT NOT NULL, text TEXT NOT NULL);
+        CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, source TEXT NOT NULL, material TEXT NOT NULL);
+        INSERT INTO chats VALUES (-1, '旧群', 1, 1);
+        INSERT INTO messages VALUES (-1, 1, NULL, 100, 'u1', NULL, '旧消息');
+        INSERT INTO inbox (date, sender_key, text) VALUES (100, 'u1', '旧转发');
+        INSERT INTO jobs (created_at, source, material) VALUES (100, 'src', 'old-mat');
+        """
+    )
+    conn.close()
+
+    store = Store(db_path)
+    try:
+        old = store.fetch_messages(-1, Range(count=10, label=""))
+        assert old == [ChatLine(1, 100, "u1", None, "旧消息", None)]
+        assert store.inbox() == [ChatLine(1, 100, "u1", None, "旧转发", None)]
+        assert store.job_images(1) == []
+
+        store.add_message(-1, ChatLine(2, 200, "u2", 1, "[图片] 截图", "fid-2"))
+        assert store.fetch_messages(-1, Range(count=10, label=""))[-1].image_file_id == "fid-2"
+        store.add_inbox(200, "u2", "[图片]", "fid-in")
+        assert store.inbox()[-1].image_file_id == "fid-in"
+        job_id = store.add_job("src", "mat", [(2, "fid-2")])
+        assert store.job_images(job_id) == [(2, "fid-2")]
+    finally:
+        store.close()

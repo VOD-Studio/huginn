@@ -33,6 +33,13 @@ from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from .config import Config
+from .media import (
+    IMAGE_FORMATS,
+    MAX_IMAGE_BYTES,
+    MAX_IMAGE_PIXELS,
+    download_image,
+    image_attachment,
+)
 from .redact import redact
 from .store import Store
 
@@ -42,7 +49,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("huginn")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 TTL = 600
-MAX_BYTES = 10 * 1024 * 1024
+MAX_BYTES = MAX_IMAGE_BYTES
 PROFILE_COMMANDS = {
     "profile": "查看机器人资料",
     "setname": "修改显示名称",
@@ -89,11 +96,7 @@ def owner_private(msg: Message, owner: int) -> bool:
 
 
 def attachment(msg: Message) -> PhotoSize | Document | None:
-    if msg.photo:
-        return msg.photo[-1]
-    if msg.document and (msg.document.mime_type or "").startswith("image/"):
-        return msg.document
-    return None
+    return image_attachment(msg)
 
 
 def avatar_caption(msg: Message) -> bool:
@@ -114,8 +117,8 @@ def square_jpeg(raw: bytes | bytearray) -> bytes:
     if len(raw) > MAX_BYTES:
         raise ValueError("请发 10 MB 以内的图片。")
     try:
-        with Image.open(io.BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as image:
-            if image.width * image.height > 16_000_000 or getattr(image, "is_animated", False):
+        with Image.open(io.BytesIO(raw), formats=IMAGE_FORMATS) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS or getattr(image, "is_animated", False):
                 raise ValueError("请发 1600 万像素以内的静态图片。")
             image.draft("RGB", (640, 640))
             square = ImageOps.fit(ImageOps.exif_transpose(image), (640, 640), Image.Resampling.LANCZOS)
@@ -197,11 +200,14 @@ class ProfileManager:
             link_preview_options=NO_PREVIEW,
         )
 
-    async def handle(self, msg: Message, request: ProfileRequest, media: PhotoSize | Document | None) -> str:
+    async def handle(
+        self, msg: Message, request: ProfileRequest, media: PhotoSize | Document | None,
+        *, raw_photo: bytes | None = None,
+    ) -> str:
         if not owner_private(msg, self.cfg.owner_id):
             return ""
         try:
-            return await self._prepare(msg, request, media)
+            return await self._prepare(msg, request, media, raw_photo=raw_photo)
         except ValueError as e:
             answer = str(e)
         except TelegramError as e:
@@ -210,7 +216,10 @@ class ProfileManager:
         await msg.reply_text(answer)
         return answer
 
-    async def _prepare(self, msg: Message, request: ProfileRequest, media: PhotoSize | Document | None) -> str:
+    async def _prepare(
+        self, msg: Message, request: ProfileRequest, media: PhotoSize | Document | None,
+        *, raw_photo: bytes | None = None,
+    ) -> str:
         action, value = request.action, request.value.strip()
         if action == "profile":
             await self.show(msg)
@@ -240,15 +249,14 @@ class ProfileManager:
                 value = ""
             preview = f"将默认{field}改为\n\n{value}" if value else f"将清空默认{field}。"
         elif action == "setavatar":
-            if not media:
+            if not media and raw_photo is None:
                 raise ValueError("请回复要用的图片发 /setavatar，或发图片时配文「用这张当头像」。")
-            if media.file_size and media.file_size > MAX_BYTES:
+            if raw_photo is None and media.file_size and media.file_size > MAX_BYTES:
                 raise ValueError("请发 10 MB 以内的图片。")
             async with self._images:
-                file = await media.get_file()
-                if not file.file_path:
-                    raise ValueError("无法下载这张图片，请重新发送。")
-                raw = await file.download_as_bytearray()
+                raw = raw_photo if raw_photo is not None else await download_image(
+                    msg.get_bot(), media.file_id, file_size=media.file_size,
+                )
                 photo = await asyncio.to_thread(square_jpeg, raw)
             preview = "将这张图片设为我的 Telegram 头像。"
         elif action == "removeavatar":

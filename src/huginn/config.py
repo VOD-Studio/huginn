@@ -74,6 +74,7 @@ class Config:
     image_model: str = "gpt-image-2.5-sunburst"
     extra_chat_ids: frozenset[int] = frozenset()
     extra_admin_ids: frozenset[int] = frozenset()
+    max_summary_images: int = 20
 
     @property
     def admin_ids(self) -> frozenset[int]:
@@ -109,4 +110,5 @@ class Config:
             default_count=_int("HUGINN_DEFAULT_COUNT", 200),
             max_count=_int("HUGINN_MAX_COUNT", 2000),
             chunk_chars=_int("HUGINN_CHUNK_CHARS", 60000),
+            max_summary_images=max(0, _int("HUGINN_MAX_SUMMARY_IMAGES", 20)),
         )

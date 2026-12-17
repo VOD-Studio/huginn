@@ -9,6 +9,7 @@ import logging
 import sys
 import time
 from collections import defaultdict, deque
+from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -18,6 +19,7 @@ from telegram import (
     BotCommand,
     BotCommandScopeChat,
     CallbackQuery,
+    Document,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -27,6 +29,7 @@ from telegram import (
     MessageOriginChat,
     MessageOriginHiddenUser,
     MessageOriginUser,
+    PhotoSize,
     Update,
 )
 from telegram.constants import (
@@ -51,6 +54,12 @@ from telegram.ext import (
 from .config import Config, ConfigError
 from .github import GitHub
 from .llm import Summarizer
+from .media import (
+    SUMMARY_IMAGE_MAX_SIDE,
+    download_image,
+    encode_image_data_url,
+    image_attachment,
+)
 from .profile import (
     COMMANDS,
     PROFILE_COMMANDS,
@@ -67,6 +76,9 @@ from .transcript import ChatLine, build_entries
 log = logging.getLogger("huginn")
 
 TEXT_LIMIT = 3500  # Telegram allows 4096; leave room for headers and HTML escaping
+MAX_CHAT_IMAGES = 6
+MAX_HISTORY_IMAGES = 6
+ALBUM_DELAY = 0.5
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 PRESENT = (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER, ChatMemberStatus.RESTRICTED)
 GONE = (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
@@ -78,7 +90,7 @@ STATUS_TEXT = {
 }
 
 CHAT_HELP = """<b>Huginn · AI 聊天</b>
-私聊直接发文字或用 /chat 提问。群里 @我、回复我的消息，或发 /chat 问题，我会在原群公开回复。
+私聊直接发文字、图片或用 /chat 提问，也可以回复图片提问。群里 @我、回复我的消息，或发 /chat 问题（都可附带或回复图片），我会在原群公开回复。
 每个人的对话按私聊、群和话题分开。/new 只清空你在当前对话里的上下文。"""
 
 HELP = CHAT_HELP + """
@@ -109,15 +121,49 @@ class Conversation:
     # Updates are concurrent. A follow-up must see the previous answer, even on a slow request.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     turns: deque[tuple[str, str]] = field(default_factory=lambda: deque(maxlen=12))
+    turn_images: deque[tuple[str, ...]] = field(default_factory=lambda: deque(maxlen=12))
     last_used: float = field(default_factory=time.time)
 
-    def remember(self, question: str, answer: str, limit: int) -> None:
+    def clear(self) -> None:
+        self.turns.clear()
+        self.turn_images.clear()
+
+    def history(self) -> list[tuple[str, str, tuple[str, ...]]]:
+        if not self.turns:
+            return []
+        missing = len(self.turns) - len(self.turn_images)
+        imgs = ([()] * max(missing, 0)) + list(self.turn_images)[-len(self.turns) :]
+        return [(q, a, im) for (q, a), im in zip(self.turns, imgs, strict=True)]
+
+    def remember(
+        self,
+        question: str,
+        answer: str,
+        limit: int,
+        images: Sequence[str] = (),
+        max_images: int = MAX_HISTORY_IMAGES,
+    ) -> None:
         self.last_used = time.time()
         self.turns.append((question, answer))
+        self.turn_images.append(tuple(images))
         size = sum(len(q) + len(a) for q, a in self.turns)
         while self.turns and size > limit:
             q, a = self.turns.popleft()
+            if self.turn_images:
+                self.turn_images.popleft()
             size -= len(q) + len(a)
+        total_images = sum(len(im) for im in self.turn_images)
+        for i, im in enumerate(self.turn_images):
+            if total_images <= max_images:
+                break
+            if im:
+                excess = total_images - max_images
+                if len(im) <= excess:
+                    self.turn_images[i] = ()
+                    total_images -= len(im)
+                else:
+                    self.turn_images[i] = im[excess:]
+                    total_images -= excess
 
 
 def topic_id(msg: Message) -> int | None:
@@ -132,22 +178,66 @@ def reply_target(msg: Message) -> Message | None:
     return reply
 
 
+def _strip_mentions(text: str, mentions: list[MessageEntity]) -> str:
+    # Telegram entity offsets are in UTF-16 units. Remove only our own mentions.
+    encoded = text.encode("utf-16-le")
+    for entity in reversed(mentions):
+        encoded = encoded[: 2 * entity.offset] + encoded[2 * (entity.offset + entity.length) :]
+    return encoded.decode("utf-16-le").strip()
+
+
+def caption_command(msg: Message, bot) -> tuple[str | None, str]:
+    caption = msg.caption or ""
+    for entity, token in msg.parse_caption_entities([MessageEntity.BOT_COMMAND]).items():
+        if entity.offset == 0:
+            cmd, _, target = token[1:].partition("@")
+            rest = caption[entity.length :].strip()
+            if target and target.lower() != bot.username.lower():
+                return "other_bot", rest
+            return cmd.lower(), rest
+    return None, caption.strip()
+
+
+def private_caption_question(msg: Message, bot) -> str | None:
+    """Returns question text for an image caption in private chat, or None for non-chat bot commands."""
+    cmd, rest = caption_command(msg, bot)
+    if cmd is None or cmd == "chat":
+        return rest
+    if cmd == "other_bot" or cmd in COMMANDS:
+        return None
+    return (msg.caption or "").strip()
+
+
 def group_question(msg: Message, bot) -> str | None:
-    """Only an explicit mention or a reply to us addresses the bot in a group."""
-    mentions = [
-        entity for entity, name in msg.parse_entities([MessageEntity.MENTION]).items()
-        if name.lower() == f"@{bot.username}".lower()
-    ]
-    if not mentions:
+    """Only an explicit mention, /chat caption or a reply to us addresses the bot in a group."""
+    if msg.text is not None:
+        mentions = [
+            entity for entity, name in msg.parse_entities([MessageEntity.MENTION]).items()
+            if name.lower() == f"@{bot.username}".lower()
+        ]
+        if mentions:
+            return _strip_mentions(msg.text, mentions)
         reply = reply_target(msg)
         if reply and reply.from_user and reply.from_user.id == bot.id:
             return msg.text.strip()
         return None
-    # Telegram entity offsets are in UTF-16 units. Remove only our own mentions.
-    text = msg.text.encode("utf-16-le")
-    for entity in reversed(mentions):
-        text = text[: 2 * entity.offset] + text[2 * (entity.offset + entity.length) :]
-    return text.decode("utf-16-le").strip()
+    if image_attachment(msg) is None:
+        return None
+    cmd, rest = caption_command(msg, bot)
+    if cmd == "chat":
+        return rest
+    if cmd == "other_bot":
+        return None
+    mentions = [
+        entity for entity, name in msg.parse_caption_entities([MessageEntity.MENTION]).items()
+        if name.lower() == f"@{bot.username}".lower()
+    ]
+    if mentions:
+        return _strip_mentions(msg.caption or "", mentions)
+    reply = reply_target(msg)
+    if reply and reply.from_user and reply.from_user.id == bot.id:
+        return (msg.caption or "").strip()
+    return None
 
 
 def esc(text: object) -> str:
@@ -262,6 +352,8 @@ class Huginn:
         self._tasks: set[asyncio.Task] = set()
         self._chat_users = filters.User(user_id=cfg.chat_user_ids) & ~filters.SenderChat.ALL
         self._conversations: dict[tuple[int, int | None, int], Conversation] = defaultdict(Conversation)
+        self._albums: dict[tuple[int, str], list[Message]] = {}
+        self._album_delay = ALBUM_DELAY
 
         # Bind each admin's handlers once. Shared clients, group records and chat
         # locks stay on the same event loop. Never swap the active user on an update.
@@ -304,8 +396,11 @@ class Huginn:
         app.add_handler(CommandHandler("new", self.cmd_new, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=chat_user & private))
         app.add_handler(CallbackQueryHandler(self.on_callback))
-        # Other chat users have no access to draft replies, attachments or the owner's inbox.
-        app.add_handler(MessageHandler(chat_user & private & filters.TEXT & ~filters.COMMAND, self.on_chat_text))
+        # Other chat users have no access to draft replies, non-image attachments or the owner's inbox.
+        chat_media = filters.PHOTO | (filters.Document.IMAGE & ~filters.ANIMATION)
+        app.add_handler(
+            MessageHandler(chat_user & private & ~filters.COMMAND & (filters.TEXT | chat_media), self.on_chat_message)
+        )
         # Recording runs in its own group so it sees messages the handlers above also matched.
         app.add_handler(MessageHandler(groups & filters.StatusUpdate.MIGRATE, self.on_migrate), group=1)
         app.add_handler(MessageHandler(groups & ~filters.COMMAND & ~filters.StatusUpdate.ALL, self.on_group_message), group=1)
@@ -433,24 +528,84 @@ class Huginn:
             self.groups.migrate_chat(msg.chat_id, msg.migrate_to_chat_id)
             log.info("chat %s became supergroup %s", msg.chat_id, msg.migrate_to_chat_id)
 
-    async def on_group_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        msg = update.effective_message
-        if msg is None:
-            return
-        if msg.text and msg.forward_origin is None and self._chat_users.check_update(update):
-            question = group_question(msg, context.bot)
-            if question is not None:
-                if update.message:  # never re-run a prompt on edit
-                    await self.chat(msg, question)
-                return
+    async def _collect_album(self, msg: Message) -> list[Message] | None:
+        """Batches photos in one Telegram media group; returns the sorted list only to the first update."""
+        if not msg.media_group_id:
+            return [msg]
+        key = (msg.chat_id, msg.media_group_id)
+        bucket = self._albums.get(key)
+        if bucket is not None:
+            bucket.append(msg)
+            return None
+        bucket = [msg]
+        self._albums[key] = bucket
+        try:
+            await asyncio.sleep(self._album_delay)
+        finally:
+            self._albums.pop(key, None)
+        bucket.sort(key=lambda m: m.message_id)
+        return bucket
+
+    def _record_group_message(self, msg: Message) -> None:
         if not self.groups.is_enabled(msg.chat_id):
             return
         text = message_text(msg)
         if text is None:
             return
         reply = reply_target(msg)
-        line = ChatLine(msg.message_id, int(msg.date.timestamp()), sender_key(msg), reply.message_id if reply else None, text)
+        media = image_attachment(msg)
+        line = ChatLine(
+            msg.message_id,
+            int(msg.date.timestamp()),
+            sender_key(msg),
+            reply.message_id if reply else None,
+            text,
+            media.file_id if media else None,
+        )
         self.groups.add_message(msg.chat_id, line, topic_id(msg))
+
+    async def _maybe_group_album_chat(self, album: list[Message], bot) -> bool:
+        anchor = None
+        questions = []
+        for item in album:
+            q = group_question(item, bot)
+            if q is not None:
+                anchor = anchor or item
+                if q:
+                    questions.append(q)
+        if anchor is None:
+            return False
+        media = [a for item in album if (a := image_attachment(item))]
+        await self.chat(anchor, "\n".join(questions), media=media)
+        return True
+
+    async def on_group_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        if msg is None:
+            return
+        if (
+            msg.media_group_id
+            and update.message
+            and msg.forward_origin is None
+            and image_attachment(msg) is not None
+            and self._chat_users.check_update(update)
+        ):
+            album = await self._collect_album(msg)
+            if album is None:
+                return
+            if await self._maybe_group_album_chat(album, context.bot):
+                return
+            for item in album:
+                self._record_group_message(item)
+            return
+        if msg.forward_origin is None and self._chat_users.check_update(update):
+            question = group_question(msg, context.bot)
+            if question is not None:
+                if update.message:  # never re-run a prompt on edit
+                    media = [m] if (m := image_attachment(msg)) else None
+                    await self.chat(msg, question, media=media)
+                return
+        self._record_group_message(msg)
 
     async def cmd_enable(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat = update.effective_chat
@@ -470,9 +625,43 @@ class Huginn:
     def conversation(self, msg: Message) -> Conversation:
         return self._conversations[msg.chat_id, topic_id(msg), msg.from_user.id]
 
-    async def on_chat_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    @staticmethod
+    def _private_album_request(
+        album: list[Message], bot,
+    ) -> tuple[Message, str, list[PhotoSize | Document]] | None:
+        anchor = album[0]
+        questions: list[str] = []
+        had_non_chat_cmd = False
+        for item in album:
+            if item.caption:
+                q = private_caption_question(item, bot)
+                if q is None:
+                    had_non_chat_cmd = True
+                else:
+                    if not questions:
+                        anchor = item
+                    if q:
+                        questions.append(q)
+        if had_non_chat_cmd and not questions:
+            return None
+        media = [a for item in album if (a := image_attachment(item))]
+        return anchor, "\n".join(questions), media
+
+    async def on_chat_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
-        await self.chat(msg, msg.text.strip())
+        if msg.text is not None:
+            await self.chat(msg, msg.text.strip())
+            return
+        if image_attachment(msg) is None:
+            return
+        album = await self._collect_album(msg)
+        if album is None:
+            return
+        req = self._private_album_request(album, context.bot)
+        if req is None:
+            return
+        anchor, question, media = req
+        await self.chat(anchor, question, media=media)
 
     async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
@@ -481,7 +670,7 @@ class Huginn:
             admin.profile.forget_photo(topic_id(msg))
         conversation = self.conversation(msg)
         async with conversation.lock:
-            conversation.turns.clear()
+            conversation.clear()
             await msg.reply_text("已开始新对话。")
 
     async def cmd_chat(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -490,35 +679,63 @@ class Huginn:
         admin = self.admins.get(msg.from_user.id, self)
         await admin.chat(msg, msg.text[msg.entities[0].length :].strip())
 
-    async def chat(self, msg: Message, question: str) -> None:
-        if not question:
+    async def chat(
+        self, msg: Message, question: str, media: list[PhotoSize | Document] | None = None,
+    ) -> None:
+        chat_media = list(media) if media else []
+        if not chat_media:
+            reply = reply_target(msg)
+            if reply and (reply_media := image_attachment(reply)):
+                chat_media = [reply_media]
+        if not question and not chat_media:
             await msg.reply_text("请写上问题，例如 /chat 你能做什么？")
             return
         allow_profile = owner_private(msg, self.cfg.owner_id)
         # A newer picture can arrive while the model is thinking.
-        media = self.profile.photo_source(msg) if allow_profile else None
+        avatar_media = (chat_media[0] if chat_media else self.profile.photo_source(msg)) if allow_profile else None
         conversation = self.conversation(msg)
         async with conversation.lock:
             try:
                 await msg.get_bot().send_chat_action(msg.chat_id, ChatAction.TYPING, message_thread_id=topic_id(msg))
             except TelegramError:
                 pass
-            question = redact(question)
+            encoded_images: list[str] = []
+            avatar_raw: bytes | None = None
+            if chat_media:
+                try:
+                    for index, item in enumerate(chat_media[:MAX_CHAT_IMAGES]):
+                        raw = await download_image(msg.get_bot(), item.file_id, file_size=item.file_size)
+                        encoded_images.append(await asyncio.to_thread(encode_image_data_url, raw))
+                        if index == 0 and avatar_media is item:
+                            avatar_raw = raw
+                except ValueError as e:
+                    await msg.reply_text(str(e))
+                    return
+                except TelegramError as e:
+                    log.warning("chat image download failed (%s)", type(e).__name__)
+                    await msg.reply_text("暂时无法从 Telegram 下载图片，请稍后再试。")
+                    return
+            question = redact(question) if question else ""
             try:
                 result = await self.llm.chat(
-                    list(conversation.turns), question, allow_profile=allow_profile, has_photo=media is not None,
+                    conversation.history(),
+                    question,
+                    images=encoded_images,
+                    allow_profile=allow_profile,
+                    has_photo=avatar_media is not None,
                 )
             except (OpenAIError, RuntimeError, ValueError) as e:
                 log.warning("AI chat failed (%s)", type(e).__name__)
                 await msg.reply_text("AI 暂时无法回答，请稍后再试。")
                 return
             if isinstance(result, ProfileRequest):
-                answer = redact(await self.profile.handle(msg, result, media))
+                answer = redact(await self.profile.handle(msg, result, avatar_media, raw_photo=avatar_raw))
             else:
                 answer = redact(result)
                 for part in split_text(answer):
                     await msg.reply_text(part, link_preview_options=NO_PREVIEW)
-            conversation.remember(question, answer, self.cfg.chunk_chars)
+            stored_q = question or ("[图片]" if len(encoded_images) == 1 else f"[{len(encoded_images)}张图片]")
+            conversation.remember(stored_q, answer, self.cfg.chunk_chars, images=encoded_images)
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
@@ -614,12 +831,40 @@ class Huginn:
             self.store.clear_inbox(newest)
             await self.dm(bot, "收件箱已清空。")
 
+    async def _load_summary_images(
+        self, bot, refs: list[tuple[int, str]],
+    ) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+        """Download and encode up to `max_summary_images` latest images, skipping failures."""
+        limit = self.cfg.max_summary_images
+        if limit <= 0 or not refs:
+            return [], []
+        selected = refs[-limit:]
+        sem = asyncio.Semaphore(4)
+
+        async def fetch(mid: int, file_id: str) -> tuple[int, str, str] | None:
+            async with sem:
+                try:
+                    raw = await download_image(bot, file_id)
+                    url = await asyncio.to_thread(encode_image_data_url, raw, max_side=SUMMARY_IMAGE_MAX_SIDE)
+                    return mid, file_id, url
+                except (ValueError, TelegramError) as e:
+                    log.warning("skipping summary image for message %s (%s)", mid, type(e).__name__)
+                    return None
+
+        results = await asyncio.gather(*(fetch(mid, fid) for mid, fid in selected))
+        loaded_images = [(mid, url) for item in results if item is not None for mid, _, url in (item,)]
+        loaded_refs = [(mid, fid) for item in results if item is not None for mid, fid, _ in (item,)]
+        return loaded_images, loaded_refs
+
     async def run_job(self, bot, display: str, source: str, lines: list[ChatLine]) -> bool:
         status = await self.dm(bot, f"⏳ 正在总结{display}，共 {len(lines)} 条…")
         entries, speakers = build_entries(lines, self.cfg.tz, str(self.cfg.owner_id))
+        image_candidates = [(line.message_id, line.image_file_id) for line in lines if line.image_file_id]
+        loaded_images, loaded_refs = await self._load_summary_images(bot, image_candidates)
         started = time.monotonic()
         try:
-            result = await self.llm.analyze(entries, source, len(lines), speakers)
+            analyze_kwargs = {"images": loaded_images} if loaded_images else {}
+            result = await self.llm.analyze(entries, source, len(lines), speakers, **analyze_kwargs)
         except Exception as e:
             log.exception("summary failed")
             text = f"❌ 总结失败：{e}"
@@ -628,10 +873,19 @@ class Huginn:
             else:
                 await self.dm(bot, text[:TEXT_LIMIT])
             return False
-        log.info("summarized %d messages in %.1fs, %d drafts", len(lines), time.monotonic() - started, len(result.issues))
-        job_id = self.store.add_job(display, result.material)
+        log.info(
+            "summarized %d messages (%d images) in %.1fs, %d drafts",
+            len(lines), len(loaded_images), time.monotonic() - started, len(result.issues),
+        )
+        job_id = self.store.add_job(display, result.material, loaded_refs or None)
         parts = split_text(result.summary or "（模型没有给出总结）")
-        header = f"📋 <b>{esc(display)}</b>，共 {len(lines)} 条\n\n"
+        image_note = ""
+        if loaded_images:
+            if len(image_candidates) > len(loaded_images):
+                image_note = f"（已看 {len(loaded_images)}/{len(image_candidates)} 张图）"
+            else:
+                image_note = f"（含 {len(loaded_images)} 张图）"
+        header = f"📋 <b>{esc(display)}</b>，共 {len(lines)} 条{image_note}\n\n"
         if status:
             await status.edit_text(header + esc(parts[0]), parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
         else:
@@ -682,22 +936,39 @@ class Huginn:
             draft = self.store.draft_by_message(reply.message_id)
             if draft is not None:
                 feedback = (msg.text or msg.caption or "").strip()
-                if feedback:
-                    await self.revise(context.bot, draft.id, feedback)
+                photo = image_attachment(msg)
+                if feedback or photo:
+                    if photo is None:
+                        await self.revise(context.bot, draft.id, feedback)
+                    else:
+                        await self.revise_with_photo(context.bot, msg, draft.id, feedback, photo)
                 return
-        if msg.forward_origin is None and msg.text:
+        if msg.forward_origin is None and msg.text is not None:
             await self.chat(msg, msg.text.strip())
             return
-        self.profile.remember_photo(msg)
-        if msg.forward_origin is None and avatar_caption(msg):
-            await self.profile.handle(msg, ProfileRequest("setavatar"), self.profile.photo_source(msg))
+        if msg.forward_origin is None and image_attachment(msg) is not None:
+            self.profile.remember_photo(msg)
+            album = await self._collect_album(msg)
+            if album is None:
+                return
+            if avatar_msg := next((m for m in album if avatar_caption(m)), None):
+                self.profile.remember_photo(avatar_msg)
+                await self.profile.handle(avatar_msg, ProfileRequest("setavatar"), self.profile.photo_source(avatar_msg))
+                return
+            self.profile.remember_photo(album[-1])
+            req = self._private_album_request(album, context.bot)
+            if req is None:
+                return
+            anchor, question, media = req
+            await self.chat(anchor, question, media=media)
             return
         text = message_text(msg, mark_forward=False)
         if text is None:
             return
         was_empty = self.store.inbox_count() == 0
         key, date = forward_origin(msg)
-        self.store.add_inbox(date, key, text)
+        media = image_attachment(msg)
+        self.store.add_inbox(date, key, text, media.file_id if media else None)
         try:
             await msg.set_reaction(ReactionEmoji.OK_HAND_SIGN)
         except TelegramError:
@@ -705,7 +976,29 @@ class Huginn:
         if was_empty:
             await msg.reply_text("已放进收件箱。转发完后发 /s 总结，/clear 清空。")
 
-    async def revise(self, bot, draft_id: int, feedback: str | None) -> None:
+    async def revise_with_photo(
+        self, bot, msg: Message, draft_id: int, feedback: str, photo: PhotoSize | Document,
+    ) -> None:
+        try:
+            raw = await download_image(bot, photo.file_id, file_size=photo.file_size)
+            data_url = await asyncio.to_thread(encode_image_data_url, raw)
+        except ValueError as e:
+            await msg.reply_text(str(e))
+            return
+        except TelegramError as e:
+            log.warning("draft feedback image download failed (%s)", type(e).__name__)
+            await msg.reply_text("暂时无法从 Telegram 下载图片，请稍后再试。")
+            return
+        await self.revise(
+            bot,
+            draft_id,
+            feedback or "请结合这张补充图片修改草稿。",
+            extra_images=[("维护者补充的修改参考图片：", data_url)],
+        )
+
+    async def revise(
+        self, bot, draft_id: int, feedback: str | None, *, extra_images: list[tuple[str, str]] | None = None,
+    ) -> None:
         draft = self.store.get_draft(draft_id)
         if draft is None:
             return
@@ -713,8 +1006,15 @@ class Huginn:
             await self.dm(bot, f"草稿 #{draft_id} {STATUS_TEXT.get(draft.status, '正在处理')}，不能再改。")
             return
         await self.edit_draft(bot, draft, "⏳ 正在重写…", buttons=False)
+        loaded_images, _ = await self._load_summary_images(bot, self.store.job_images(draft.job_id))
+        revise_images = [(f"原始消息 #{mid} 的图片：", url) for mid, url in loaded_images]
+        if extra_images:
+            revise_images.extend(extra_images)
         try:
-            new = await self.llm.revise(self.store.job_material(draft.job_id), draft.title, draft.body, draft.labels, feedback)
+            revise_kwargs = {"images": revise_images} if revise_images else {}
+            new = await self.llm.revise(
+                self.store.job_material(draft.job_id), draft.title, draft.body, draft.labels, feedback, **revise_kwargs,
+            )
         except Exception as e:
             log.exception("revision failed")
             self.store.transition(draft_id, "revising", "pending")

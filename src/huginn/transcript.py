@@ -17,6 +17,7 @@ class ChatLine:
     sender_key: str
     reply_to: int | None
     text: str
+    image_file_id: str | None = None
 
 
 def build_entries(lines: list[ChatLine], tz: tzinfo, owner_key: str) -> tuple[list[str], int]:
@@ -52,3 +53,14 @@ def chunk_entries(entries: list[str], limit: int) -> list[str]:
     if current:
         chunks.append("\n".join(current))
     return chunks
+
+
+def chunk_message_ids(chunk: str) -> set[int]:
+    """Returns message IDs whose entries appear in a chunk produced by `build_entries`."""
+    ids: set[int] = set()
+    for line in chunk.splitlines():
+        if line.startswith("#"):
+            head = line[1:].split(" ", 1)[0]
+            if head.isdigit():
+                ids.add(int(head))
+    return ids

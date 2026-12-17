@@ -231,25 +231,29 @@ def test_leave_requires_local_group_selection_and_confirmation(chat):
     asyncio.run(run())
 
 
-def test_recent_picture_stays_local_and_is_forgotten_on_new_chat(chat):
+def test_recent_picture_chats_remembers_for_avatar_and_is_forgotten_on_new_chat(chat):
     async def run():
         async with chat.app:
             chat.results["test.jpg"] = image_bytes()
             await chat.send(None, photo=[PHOTO], caption="头像显示有 bug")
-            assert chat.bot.store.inbox_count() == 1
-            assert not chat.calls["getFile"] and not chat.create.await_count
+            assert chat.bot.store.inbox_count() == 0
+            assert chat.create.await_count == 1 and len(chat.calls["getFile"]) == 1
+            content = chat.create.await_args.kwargs["input"][-1]["content"]
+            assert content[0] == {"type": "input_text", "text": "头像显示有 bug"}
+            assert content[1]["type"] == "input_image" and content[1]["image_url"].startswith("data:image/jpeg;base64,")
             await chat.send(None, photo=[{**PHOTO, "file_id": "forwarded"}], forward_origin=FORWARD)
+            assert chat.bot.store.inbox_count() == 1
+            assert chat.bot.store.inbox()[0].image_file_id == "forwarded"
             chat.create.return_value = tool("setavatar")
             await chat.send("用我刚发的图片当头像", topic=123)
-            assert not chat.calls["getFile"]
+            assert len(chat.calls["getFile"]) == 1
             await chat.send("用刚才这张图片当头像")
-            assert chat.calls["getFile"][0].parameters == {"file_id": "file"}
+            assert chat.calls["getFile"][-1].parameters == {"file_id": "file"}
             assert "图片可用于 setavatar" in chat.create.await_args.kwargs["instructions"]
-            assert "头像显示有 bug" not in str(chat.create.await_args)
             await chat.click(column=1)
             await chat.send("/new")
             await chat.send("/setavatar")
-            assert len(chat.calls["getFile"]) == 1 and not chat.bot.profile.pending
+            assert len(chat.calls["getFile"]) == 2 and not chat.bot.profile.pending
 
     asyncio.run(run())
 
@@ -273,9 +277,12 @@ def test_newer_upload_does_not_change_an_in_flight_avatar_request(chat):
         started, release = asyncio.Event(), asyncio.Event()
 
         async def slow(**kwargs):
-            started.set()
-            await release.wait()
-            return tool("setavatar")
+            last = kwargs["input"][-1]["content"]
+            if last == "用刚才这张当头像":
+                started.set()
+                await release.wait()
+                return tool("setavatar")
+            return SimpleNamespace(status="completed", output_text="收到图片")
 
         chat.create.side_effect = slow
         chat.results["test.jpg"] = image_bytes()
@@ -283,11 +290,12 @@ def test_newer_upload_does_not_change_an_in_flight_avatar_request(chat):
             await chat.send(None, photo=[PHOTO])
             first = asyncio.create_task(chat.send("用刚才这张当头像"))
             await started.wait()
-            await chat.send(None, photo=[{**PHOTO, "file_id": "new"}])
+            second = asyncio.create_task(chat.send(None, photo=[{**PHOTO, "file_id": "new"}]))
+            await asyncio.sleep(0)
             release.set()
-            await first
-            assert chat.calls["getFile"][0].parameters == {"file_id": "file"}
+            await asyncio.gather(first, second)
+            assert [c.parameters["file_id"] for c in chat.calls["getFile"]] == ["file", "file", "new"]
             await chat.send("/setavatar")
-            assert chat.calls["getFile"][1].parameters == {"file_id": "new"}
+            assert chat.calls["getFile"][-1].parameters == {"file_id": "new"}
 
     asyncio.run(run())
