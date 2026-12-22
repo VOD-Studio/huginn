@@ -14,6 +14,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
+from httpx import HTTPError
 from openai import OpenAIError
 from telegram import (
     BotCommand,
@@ -53,7 +54,8 @@ from telegram.ext import (
 )
 
 from .config import Config, ConfigError
-from .github import GitHub
+from .edits import IssueEdit, edit_request
+from .github import GitHub, GitHubError, IssueConflict
 from .llm import IssueDraft, Summarizer
 from .media import (
     SUMMARY_IMAGE_MAX_SIDE,
@@ -94,6 +96,7 @@ STATUS_TEXT = {
 CHAT_HELP = """<b>Huginn · AI 聊天与 issue</b>
 私聊直接发文字、图片或用 /chat 提问，也可以回复图片提问。群里 @我、回复我的消息，或发 /chat 问题（都可附带或回复图片），我会在原群公开回复。
 在私聊或群里都可以直接说「创建一个 issue，…」，或发 /issue 需求描述（可附带或回复图片/消息）生成待确认的 GitHub issue 草稿卡片；草稿支持点按钮 ✅ 创建、🔄 重新生成或 ✖️ 取消，回复草稿卡片（可附图片）可继续修改。群里的草稿仅发起人本人和管理员可操作。
+/edit 123 修改说明 — 编辑自己通过我提交的 issue，管理员可编辑本仓库所有 issue。可附带或回复截图，预览后确认才会更新。也可以直接回复「已创建」卡片。
 每个人的对话按私聊、群和话题分开。/new 只清空你在当前对话里的上下文。"""
 
 HELP = CHAT_HELP + """
@@ -377,6 +380,8 @@ class Huginn:
         self._conversations: dict[tuple[int, int | None, int], Conversation] = defaultdict(Conversation)
         self._albums: dict[tuple[int, str], list[Message]] = {}
         self._album_delay = ALBUM_DELAY
+        self._edits: dict[tuple[int, int], IssueEdit] = {}
+        self._editing: set[int] = set()
 
         # Bind each admin's handlers once. Shared clients, group records and chat
         # locks stay on the same event loop. Never swap the active user on an update.
@@ -417,6 +422,7 @@ class Huginn:
             app.add_handler(MessageHandler(inbox, admin.on_private))
         app.add_handler(CommandHandler("chat", self.cmd_chat, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler("issue", self.cmd_issue, filters=chat_user & (private | groups)))
+        app.add_handler(CommandHandler("edit", self.cmd_edit, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler("new", self.cmd_new, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=chat_user & private))
         app.add_handler(CallbackQueryHandler(self.on_callback))
@@ -456,7 +462,7 @@ class Huginn:
                 await self.admins[user_id or self.cfg.owner_id].profile.restore_menu(bot)
             else:
                 await bot.set_my_commands(
-                    [BotCommand(name, COMMANDS[name]) for name in ("chat", "new", "issue", "help")],
+                    [BotCommand(name, COMMANDS[name]) for name in ("chat", "new", "issue", "edit", "help")],
                     scope=BotCommandScopeChat(user_id),
                 )
         except TelegramError as e:
@@ -687,7 +693,7 @@ class Huginn:
                 return
             if issue_req := self._album_issue(album, context.bot):
                 anchor, prompt, media = issue_req
-                await self.create_issue_draft(anchor, prompt, media=media)
+                await self._issue_caption(anchor, prompt, media)
                 return
             for item in album:
                 if (draft := self._reply_draft(item, context.bot)) is not None:
@@ -703,9 +709,9 @@ class Huginn:
         if msg.forward_origin is None and self._chat_users.check_update(update):
             if (photo := image_attachment(msg)) is not None:
                 cmd, rest = caption_command(msg, context.bot)
-                if cmd == "issue":
+                if cmd in ("issue", "edit"):
                     if update.message:
-                        await self.create_issue_draft(msg, rest, media=[photo])
+                        await self._issue_caption(msg, rest, [photo])
                     return
             if (draft := self._reply_draft(msg, context.bot)) is not None:
                 if update.message:  # never re-run a draft revision on edit
@@ -748,7 +754,7 @@ class Huginn:
         for item in album:
             if item.caption:
                 cmd, rest = caption_command(item, bot)
-                if cmd == "issue":
+                if cmd in ("issue", "edit"):
                     anchor = anchor or item
                     if rest:
                         prompts.append(rest)
@@ -796,7 +802,7 @@ class Huginn:
             return
         if issue_req := self._album_issue(album, context.bot):
             anchor, prompt, media = issue_req
-            await self.create_issue_draft(anchor, prompt, media=media)
+            await self._issue_caption(anchor, prompt, media)
             return
         for item in album:
             if (draft := self._reply_draft(item, context.bot)) is not None:
@@ -829,6 +835,9 @@ class Huginn:
     async def chat(
         self, msg: Message, question: str, media: list[PhotoSize | Document] | None = None,
     ) -> None:
+        if request := edit_request(question):
+            await self._preview_edit(msg, *request, media or ())
+            return
         chat_media = list(media) if media else []
         reply = reply_target(msg)
         if not chat_media and reply and (reply_media := image_attachment(reply)):
@@ -897,6 +906,127 @@ class Huginn:
                     await msg.reply_text(part, link_preview_options=NO_PREVIEW)
             stored_q = question or ("[图片]" if len(encoded_images) == 1 else f"[{len(encoded_images)}张图片]")
             conversation.remember(stored_q, answer, self.cfg.chunk_chars, images=encoded_images)
+
+    async def cmd_edit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        await self._edit_command(msg, msg.text[msg.entities[0].length :], ())
+
+    async def _issue_caption(self, msg: Message, prompt: str, media: list[PhotoSize | Document]) -> None:
+        if caption_command(msg, msg.get_bot())[0] == "edit":
+            await self._edit_command(msg, prompt, media)
+        else:
+            await self.create_issue_draft(msg, prompt, media=media)
+
+    async def _edit_command(self, msg: Message, text: str, media: Sequence[PhotoSize | Document]) -> None:
+        request = edit_request(text, command=True)
+        if request is None:
+            await msg.reply_text("用法：/edit 123 修改说明，也可以回复截图发送 /edit 123。")
+            return
+        await self._preview_edit(msg, *request, media)
+
+    def _issue_url(self, number: int) -> str:
+        return f"https://github.com/{self.cfg.github_repo}/issues/{number}"
+
+    def _can_edit_issue(self, user_id: int, number: int) -> bool:
+        return user_id in self.admins or (
+            user_id in self.cfg.chat_user_ids and self.groups.owns_issue(user_id, self._issue_url(number))
+        )
+
+    async def _preview_edit(
+        self, msg: Message, number: int, feedback: str, media: Sequence[PhotoSize | Document],
+    ) -> None:
+        if not self._can_draft_issue(msg) or not self._can_edit_issue(msg.from_user.id, number):
+            await msg.reply_text("只能编辑自己通过我提交的 issue，或请管理员协助。")
+            return
+        if not self.github:
+            await msg.reply_text("还没配置 GITHUB_TOKEN，暂时不能编辑。")
+            return
+        reply = reply_target(msg)
+        if not media and reply and (photo := image_attachment(reply)):
+            if reply.has_protected_content:
+                await msg.reply_text("不能上传受保护的图片。")
+                return
+            media = [photo]
+        if media and (msg.has_protected_content or len(media) > MAX_CHAT_IMAGES):
+            await msg.reply_text(f"每次最多附带 {MAX_CHAT_IMAGES} 张非受保护的截图。")
+            return
+        if not feedback and not media:
+            await msg.reply_text("请写上修改说明或附带截图。")
+            return
+        try:
+            original = await self.github.get_issue(number)
+            current = IssueDraft(original.title, original.body, original.labels)
+            images = []
+            for index, photo in enumerate(media, 1):
+                raw = await download_image(msg.get_bot(), photo.file_id, file_size=photo.file_size)
+                images.append((f"补充截图 #{index}：", await asyncio.to_thread(encode_image_data_url, raw)))
+            proposed = await self.llm.edit_issue(current, feedback, images) if feedback else current
+        except (HTTPError, TelegramError, OpenAIError, RuntimeError, ValueError) as exc:
+            log.warning("issue edit preview failed (%s)", type(exc).__name__)
+            await msg.reply_text("无法生成修改预览，请检查 issue 编号、图片和访问权限后重试。")
+            return
+        edit = IssueEdit(msg.from_user.id, original, proposed, tuple(item.file_id for item in media))
+        preview = edit.preview()
+        if not preview:
+            await msg.reply_text("没有需要更改的内容。")
+            return
+        parts = split_text(f"修改预览 · {self._issue_url(number)}\n\n{preview}")
+        for part in parts[:-1]:
+            await msg.reply_text(part, link_preview_options=NO_PREVIEW)
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(f"确认更新 #{number}", callback_data="e:apply"),
+            InlineKeyboardButton("取消", callback_data="e:cancel"),
+        ]])
+        sent = await msg.reply_text(
+            parts[-1] + "\n\n仅发起人可确认，15 分钟内有效。", reply_markup=keyboard, link_preview_options=NO_PREVIEW,
+        )
+        key = (msg.chat_id, sent.message_id)
+        self._edits[key] = edit
+        asyncio.get_running_loop().call_later(900, self._edits.pop, key, None)
+
+    async def _confirm_edit(self, query: CallbackQuery, action: str) -> None:
+        msg = query.message
+        key = (msg.chat_id, msg.message_id)
+        edit = self._edits.get(key)
+        if edit is None or action not in ("apply", "cancel"):
+            await query.answer("预览已失效，请重新编辑。", show_alert=True)
+            return
+        number = edit.original.number
+        if query.from_user.id != edit.user_id or not self._can_edit_issue(edit.user_id, number):
+            await query.answer("只有发起人可以操作。", show_alert=True)
+            return
+        if action == "apply" and number in self._editing:
+            await query.answer("正在更新，请稍后再试。")
+            return
+        del self._edits[key]
+        if action == "cancel":
+            await query.answer()
+            await query.edit_message_text(f"已取消修改 #{number}。")
+            return
+        self._editing.add(number)
+        try:
+            await query.answer("正在更新…")
+            new = edit.proposed
+            body = new.body
+            if edit.images and await self.github.get_issue(number) != edit.original:
+                raise IssueConflict("issue changed")
+            for file_id in edit.images:
+                raw = await download_image(msg.get_bot(), file_id)
+                url = await self.github.upload_issue_image(await asyncio.to_thread(encode_jpeg_base64, raw))
+                body += f"\n\n![补充截图]({url})"
+            await self.github.update_issue(edit.original, title=new.title, body=body, labels=new.labels)
+        except IssueConflict:
+            result = f"#{number} 已发生变化，请重新编辑并核对最新内容。"
+        except (GitHubError, HTTPError, TelegramError, ValueError) as exc:
+            log.warning("issue update failed (%s)", type(exc).__name__)
+            result = f"未能确认 #{number} 更新成功，请检查 GitHub 后重新编辑。"
+            if edit.images:
+                result += "截图可能已上传。"
+        else:
+            result = f"已更新：{self._issue_url(number)}"
+        finally:
+            self._editing.discard(number)
+        await query.edit_message_text(result, link_preview_options=NO_PREVIEW)
 
     async def cmd_issue(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
@@ -1204,7 +1334,7 @@ class Huginn:
             if issue_req := self._album_issue(album, context.bot):
                 self.profile.remember_photo(album[-1])
                 anchor, prompt, media = issue_req
-                await self.create_issue_draft(anchor, prompt, media=media)
+                await self._issue_caption(anchor, prompt, media)
                 return
             for item in album:
                 if (draft := self._reply_draft(item, context.bot, include_legacy=True)) is not None:
@@ -1257,6 +1387,11 @@ class Huginn:
             return
         if not feedback and not photos:
             return
+        if draft.status == "created" and draft.issue_url:
+            suffix = draft.issue_url.rsplit("/", 1)[-1]
+            if suffix.isdecimal() and draft.issue_url == self._issue_url(int(suffix)):
+                await self._preview_edit(anchor, int(suffix), feedback, photos)
+                return
         reply_id = anchor.message_id if anchor.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) else None
         if not photos:
             if reply_id is not None:
@@ -1362,6 +1497,9 @@ class Huginn:
             return
         user_id = query.from_user.id
         kind, _, rest = (query.data or "").partition(":")
+        if kind == "e":
+            await self._confirm_edit(query, rest)
+            return
         if msg.chat.type == ChatType.PRIVATE:
             if msg.chat.id != user_id:
                 await query.answer()

@@ -12,7 +12,7 @@ import pytest
 from PIL import Image
 from telegram.error import BadRequest
 
-from huginn.github import GitHub
+from huginn.github import GitHub, GitHubIssue, IssueConflict
 from huginn.spec import Range
 
 OWNER = 42
@@ -228,6 +228,92 @@ def test_quoted_image_upload_failure_and_text_only(chat):
             assert chat.bot.store.get_draft(2).status == "pending"
             gh.upload_issue_image.assert_awaited_once()
             gh.create_issue.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@TEAM
+def test_edit_existing_issue_by_creator_and_admin(chat):
+    async def run():
+        original = GitHubIssue(23, "旧标题", "原文\n![旧图](https://example.org/a.jpg)", ["custom"], "v1")
+        gh = SimpleNamespace(get_issue=AsyncMock(return_value=original), update_issue=AsyncMock())
+        for admin in chat.bot.admins.values():
+            admin.github = gh
+        store = chat.bot.store
+        draft = store.add_draft(store.add_job("群", "材料"), "旧草稿", "旧正文", [], creator_id=GUEST, tg_chat_id=-1)
+        store.set_draft_message(draft.id, 77)
+        url = f"https://github.com/{chat.bot.cfg.github_repo}/issues/23"
+        store.mark_created(draft.id, url)
+        async with chat.app:
+            await chat.send("/edit 23 修改标题", user=GUEST2)
+            await chat.send("/edit 24 修改标题", user=GUEST)
+            gh.get_issue.assert_not_awaited()
+            assert "只能编辑自己" in chat.sent[-1]["text"]
+            chat.create.return_value = issue_json_response(title="新标题", body=None, labels=["custom", "bug"])
+            await chat.send("改标题并添加 bug 标签", -1, user=GUEST, topic=7, reply=77)
+            preview = chat.messages[-1]
+            assert "旧标题 → 新标题" in preview["text"] and "custom, bug" in preview["text"]
+            assert "旧图" in chat.create.await_args.kwargs["input"]
+            await chat.click(preview, user=GUEST2)
+            await chat.click(preview, user=ADMIN2)
+            gh.update_issue.assert_not_awaited()
+            await chat.click(preview, user=GUEST)
+            await chat.click(preview, user=GUEST)
+            gh.update_issue.assert_awaited_once_with(
+                original, title="新标题", body=original.body, labels=["custom", "bug"],
+            )
+            await chat.send("/edit #23 修改标题", user=GUEST)
+            await chat.click(user=GUEST, column=1)
+            await chat.click(user=GUEST)
+            assert gh.update_issue.await_count == 1
+
+            chat.create.return_value = issue_json_response(title=None, body="修改后的正文", labels=[])
+            await chat.send("修改 #23 的正文，清空标签", user=ADMIN2)
+            assert "+修改后的正文" in chat.sent[-1]["text"]
+            await chat.click(user=ADMIN2)
+            gh.update_issue.assert_awaited_with(original, title=original.title, body="修改后的正文", labels=[])
+            assert not store.owns_issue(ADMIN2, url)
+
+    asyncio.run(run())
+
+
+def test_edit_screenshot_and_conflict(chat):
+    async def run():
+        original = GitHubIssue(42, "标题", "旧正文", ["bug"], "v1")
+        gh = SimpleNamespace(
+            get_issue=AsyncMock(return_value=original), update_issue=AsyncMock(),
+            upload_issue_image=AsyncMock(return_value="https://example.org/screen.jpg"),
+        )
+        chat.bot.github = gh
+        chat.results["screen.jpg"] = make_image()
+        reply = {
+            "message_id": 88, "date": 150, "chat": {"id": OWNER, "type": "private"}, "photo": photo("screen"),
+        }
+        async with chat.app:
+            await chat.send("/edit 42", reply_to_message={**reply, "has_protected_content": True})
+            assert "受保护" in chat.sent[-1]["text"]
+            await chat.send("/edit 42", reply_to_message=reply)
+            assert "1 张截图" in chat.sent[-1]["text"]
+            chat.create.assert_not_awaited()
+            gh.upload_issue_image.assert_not_awaited()
+            gh.get_issue.return_value = GitHubIssue(42, "已更新", "新内容", [], "v2")
+            await chat.click()
+            assert "已发生变化" in chat.calls["editMessageText"][-1].parameters["text"]
+            gh.upload_issue_image.assert_not_awaited()
+            gh.update_issue.assert_not_awaited()
+
+            gh.get_issue.return_value = original
+            await chat.send(None, photo=photo("screen"), caption="/edit 42")
+            await chat.click()
+            gh.upload_issue_image.assert_awaited_once()
+            gh.update_issue.assert_awaited_once_with(
+                original, title="标题", body="旧正文\n\n![补充截图](https://example.org/screen.jpg)", labels=["bug"],
+            )
+            gh.update_issue.side_effect = IssueConflict("stale")
+            chat.create.return_value = issue_json_response(title="新标题", body=None, labels=["bug"])
+            await chat.send("/edit 42 更新标题")
+            await chat.click()
+            assert "已发生变化" in chat.calls["editMessageText"][-1].parameters["text"]
 
     asyncio.run(run())
 

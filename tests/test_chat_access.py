@@ -36,7 +36,7 @@ def test_private_chat_and_guest_menu(chat):
             await chat.send("/start", user=GUEST)
             menu = chat.calls["setMyCommands"][-1].parameters
             assert menu["scope"] == {"type": "chat", "chat_id": GUEST}
-            assert [c["command"] for c in menu["commands"]] == ["chat", "new", "issue", "help"]
+            assert [c["command"] for c in menu["commands"]] == ["chat", "new", "issue", "edit", "help"]
             assert "/profile" not in chat.sent[-1]["text"] and "/chat" in chat.sent[-1]["text"]
             await chat.send("来自管理员")
             assert [t["name"] for t in chat.create.await_args.kwargs["tools"]] == ["bot_profile", "draft_issue"]

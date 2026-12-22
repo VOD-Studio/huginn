@@ -63,10 +63,11 @@ PROFILE_COMMANDS = {
 }
 COMMANDS = {
     "chat": "向 AI 提问", "new": "开始新对话", "s": "总结群聊或收件箱",
-    "issue": "直接起草 GitHub issue", "status": "查看状态", "clear": "清空收件箱", "help": "使用说明",
+    "issue": "直接起草 GitHub issue", "edit": "编辑已提交的 GitHub issue",
+    "status": "查看状态", "clear": "清空收件箱", "help": "使用说明",
     **PROFILE_COMMANDS,
 }
-DEFAULT_MENU = ("chat", "new", "s", "issue", "status", "clear", "profile", "help")
+DEFAULT_MENU = ("chat", "new", "s", "issue", "edit", "status", "clear", "profile", "help")
 TEXT_FIELDS = {
     "setname": ("显示名称", 64),
     "setbio": ("个人简介", 120),

@@ -76,6 +76,63 @@ def test_draft_transitions():
     assert s.job_material(job) == "material"
 
 
+def test_issue_ownership_survives_pruning_and_restart(tmp_path):
+    path = tmp_path / "store.db"
+    url = "https://github.com/team/project/issues/1"
+    s = Store(path)
+    try:
+        job = s.add_job("src", "material")
+        draft = s.add_draft(job, "t", "b", [], tg_chat_id=42, creator_id=7)
+        s.mark_created(draft.id, url)
+        assert s.owns_issue(7, url)
+        assert not s.owns_issue(42, url)
+        assert not s.owns_issue(7, "https://github.com/team/other/issues/1")
+        unknown = s.add_draft(job, "t", "b", [], tg_chat_id=42)
+        s.mark_created(unknown.id, url + "2")
+        assert not s.owns_issue(42, url + "2")
+        s.db.execute("UPDATE jobs SET created_at = 1")
+        s.prune(2)
+        assert s.get_draft(draft.id) is None
+    finally:
+        s.close()
+
+    s = Store(path)
+    try:
+        assert s.owns_issue(7, url)
+        assert not s.owns_issue(42, url)
+    finally:
+        s.close()
+
+
+def test_migrates_only_created_issues_with_known_creators(tmp_path):
+    path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE drafts (
+            id INTEGER PRIMARY KEY, tg_message_id INTEGER, tg_chat_id INTEGER, creator_id INTEGER,
+            status TEXT, issue_url TEXT
+        );
+        INSERT INTO drafts VALUES
+            (1, 10, 42, 7, 'created', 'https://x/1'),
+            (2, 11, 42, NULL, 'created', 'https://x/2'),
+            (3, 12, 42, 7, 'edited', 'https://x/3'),
+            (4, 13, 42, 7, 'pending', 'https://x/4');
+        """
+    )
+    conn.close()
+
+    s = Store(path)
+    try:
+        assert s.owns_issue(7, "https://x/1")
+        assert not s.owns_issue(42, "https://x/1")
+        assert not s.owns_issue(42, "https://x/2")
+        assert not s.owns_issue(7, "https://x/3")
+        assert not s.owns_issue(7, "https://x/4")
+    finally:
+        s.close()
+
+
 def test_prune():
     s = make()
     s.enable_chat(-1, "g")

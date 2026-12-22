@@ -118,6 +118,17 @@ class Store:
             if column not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
         self.db.execute("CREATE INDEX IF NOT EXISTS drafts_by_chat_message ON drafts (tg_chat_id, tg_message_id)")
+        # Keep ownership independent of drafts, which are pruned along with their jobs.
+        if not self.db.execute("PRAGMA table_info(issue_owners)").fetchone():
+            with self.db:
+                self.db.execute("BEGIN")
+                self.db.execute("CREATE TABLE issue_owners (issue_url TEXT PRIMARY KEY NOT NULL, creator_id INTEGER NOT NULL)")
+                self.db.execute(
+                    "INSERT INTO issue_owners (issue_url, creator_id) "
+                    "SELECT issue_url, creator_id FROM drafts "
+                    "WHERE status = 'created' AND issue_url <> '' AND creator_id IS NOT NULL "
+                    "ORDER BY id ON CONFLICT (issue_url) DO NOTHING"
+                )
 
     def for_admin(self, user_id: int) -> Store:
         """Private inbox, jobs and drafts. The original account keeps its existing database."""
@@ -324,7 +335,20 @@ class Store:
         return self.get_draft(draft_id)
 
     def mark_created(self, draft_id: int, url: str) -> None:
-        self.db.execute("UPDATE drafts SET status = 'created', issue_url = ? WHERE id = ?", (url, draft_id))
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute("UPDATE drafts SET status = 'created', issue_url = ? WHERE id = ?", (url, draft_id))
+            self.db.execute(
+                "INSERT INTO issue_owners (issue_url, creator_id) "
+                "SELECT issue_url, creator_id FROM drafts WHERE id = ? AND creator_id IS NOT NULL AND issue_url <> '' "
+                "ON CONFLICT (issue_url) DO NOTHING",
+                (draft_id,),
+            )
+
+    def owns_issue(self, user_id: int, url: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM issue_owners WHERE issue_url = ? AND creator_id = ?", (url, user_id)
+        ).fetchone() is not None
 
     def reset_stuck_drafts(self) -> int:
         return self.db.execute("UPDATE drafts SET status = 'pending' WHERE status IN ('creating', 'revising')").rowcount
