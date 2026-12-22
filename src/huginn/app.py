@@ -59,6 +59,7 @@ from .media import (
     SUMMARY_IMAGE_MAX_SIDE,
     download_image,
     encode_image_data_url,
+    encode_jpeg_base64,
     image_attachment,
 )
 from .profile import (
@@ -333,7 +334,7 @@ def _chat_issue_material(
     return "\n".join(lines)
 
 
-def render_draft(draft: Draft, note: str = "") -> str:
+def render_draft(draft: Draft, note: str = "", *, buttons: bool = True) -> str:
     """HTML for a draft message. `note` must already be HTML."""
     body = draft.body
     if len(body) > 3000:
@@ -345,19 +346,22 @@ def render_draft(draft: Draft, note: str = "") -> str:
         f"<b>标签：</b>{esc(labels)}\n"
         f"<blockquote expandable>{esc(body)}</blockquote>"
     )
+    if buttons and draft.quoted_image_id:
+        text += "\n<b>带图创建会公开保存引用图，图中文字不会打码。</b>"
     return text + (f"\n{note}" if note else "")
 
 
-def draft_keyboard(draft_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("✅ 创建 issue", callback_data=f"d:{draft_id}:create"),
-                InlineKeyboardButton("🔄 重新生成", callback_data=f"d:{draft_id}:regen"),
-                InlineKeyboardButton("✖️ 取消", callback_data=f"d:{draft_id}:cancel"),
-            ]
-        ]
-    )
+def draft_keyboard(draft: Draft) -> InlineKeyboardMarkup:
+    prefix = f"d:{draft.id}:"
+    actions = [
+        InlineKeyboardButton("仅文字创建" if draft.quoted_image_id else "✅ 创建 issue", callback_data=prefix + "create"),
+        InlineKeyboardButton("🔄 重新生成", callback_data=prefix + "regen"),
+        InlineKeyboardButton("✖️ 取消", callback_data=prefix + "cancel"),
+    ]
+    rows = [actions]
+    if draft.quoted_image_id:
+        rows.append([InlineKeyboardButton("带引用图创建（图片将公开）", callback_data=prefix + "image")])
+    return InlineKeyboardMarkup(rows)
 
 
 class Huginn:
@@ -907,8 +911,8 @@ class Huginn:
         reply = reply_target(msg)
         reply_text = ""
         if reply:
-            if not chat_media and (reply_media := image_attachment(reply)):
-                chat_media = [reply_media]
+            if reply_media := image_attachment(reply):
+                chat_media.insert(0, reply_media)
             reply_text = (reply.text or reply.caption or "").strip()
         if not prompt and not reply_text and not chat_media:
             await msg.reply_text("请写上 issue 内容，例如 /issue 设计一组新的 App 图标，并调研应用内切换。也可以附带图片或回复消息发送。")
@@ -959,6 +963,8 @@ class Huginn:
     ) -> str:
         is_group = msg.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
         job_id = self.store.add_job("群聊直接创建" if is_group else "私聊直接创建", material, image_refs or None)
+        reply = reply_target(msg)
+        quoted = image_attachment(reply) if reply and not reply.has_protected_content else None
         draft = self.store.add_draft(
             job_id,
             issue.title,
@@ -967,6 +973,7 @@ class Huginn:
             tg_chat_id=msg.chat_id,
             tg_thread_id=topic_id(msg) if is_group else None,
             creator_id=msg.from_user.id,
+            quoted_image_id=quoted.file_id if quoted else None,
         )
         await self.send_draft(msg.get_bot(), draft, reply_to_message_id=msg.message_id if is_group else None)
         labels = ", ".join(draft.labels) or "无"
@@ -1159,7 +1166,7 @@ class Huginn:
             render_draft(draft, note),
             reply_to_message_id=reply_to_message_id,
             parse_mode=ParseMode.HTML,
-            reply_markup=draft_keyboard(draft.id),
+            reply_markup=draft_keyboard(draft),
         )
         if sent:
             self.store.set_draft_message(draft.id, sent.message_id)
@@ -1169,11 +1176,11 @@ class Huginn:
             return
         try:
             await bot.edit_message_text(
-                render_draft(draft, note),
+                render_draft(draft, note, buttons=buttons),
                 chat_id=self._draft_chat_id(draft),
                 message_id=draft.tg_message_id,
                 parse_mode=ParseMode.HTML,
-                reply_markup=draft_keyboard(draft.id) if buttons else None,
+                reply_markup=draft_keyboard(draft) if buttons else None,
                 link_preview_options=NO_PREVIEW,
             )
         except BadRequest as e:
@@ -1396,7 +1403,7 @@ class Huginn:
 
     async def handle_draft_callback(self, query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, rest: str) -> None:
         draft_str, _, action = rest.partition(":")
-        if action not in {"create", "regen", "cancel"} or not draft_str.isdecimal():
+        if action not in {"create", "image", "regen", "cancel"} or not draft_str.isdecimal():
             await query.answer()
             return
         draft_id = int(draft_str)
@@ -1408,8 +1415,8 @@ class Huginn:
         if not self._can_manage_draft(draft, query.from_user.id):
             await query.answer("只有发起人或管理员可以操作这个草稿。", show_alert=True)
             return
-        if action == "create":
-            await self.create_issue(context.bot, query, draft_id)
+        if action in {"create", "image"}:
+            await self.create_issue(context.bot, query, draft_id, with_image=action == "image")
         elif action == "regen":
             if draft.status != "pending":
                 await query.answer(f"这个草稿{STATUS_TEXT.get(draft.status, '正在处理')}")
@@ -1419,7 +1426,7 @@ class Huginn:
         elif action == "cancel":
             await self.cancel_draft(context.bot, query, draft_id)
 
-    async def create_issue(self, bot, query: CallbackQuery, draft_id: int) -> None:
+    async def create_issue(self, bot, query: CallbackQuery, draft_id: int, *, with_image: bool = False) -> None:
         draft = self.store.get_draft(draft_id)
         if draft is None:
             await query.answer("找不到这个草稿", show_alert=True)
@@ -1427,16 +1434,27 @@ class Huginn:
         if self.github is None:
             await query.answer("还没配置 GITHUB_TOKEN，暂时不能创建", show_alert=True)
             return
+        if with_image and not draft.quoted_image_id:
+            await query.answer("没有可发布的引用图片", show_alert=True)
+            return
         if not self.store.transition(draft_id, "pending", "creating"):
             await query.answer(f"这个草稿{STATUS_TEXT.get(draft.status, '正在处理')}")
             return
         await query.answer("正在创建…")
         try:
-            url = await self.github.create_issue(draft.title, draft.body, draft.labels)
+            body = draft.body
+            if with_image:
+                raw = await download_image(bot, draft.quoted_image_id)
+                jpeg = await asyncio.to_thread(encode_jpeg_base64, raw)
+                image_url = await self.github.upload_issue_image(jpeg)
+                body += f"\n\n![引用的截图]({image_url})"
+            url = await self.github.create_issue(draft.title, body, draft.labels)
         except Exception as e:
             log.exception("creating issue failed")
             self.store.transition(draft_id, "creating", "pending")
             detail = f"❌ 创建失败：{esc(e)}" if self._is_admin_private_draft(draft) else "❌ 创建失败，请稍后再试。"
+            if with_image:
+                detail += "\n图片可能已上传。请检查仓库 Contents 写权限后重试，或仅文字创建。"
             await self.edit_draft(bot, draft, detail, buttons=True)
             return
         self.store.mark_created(draft_id, url)

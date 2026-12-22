@@ -38,7 +38,11 @@ async def download_image(bot: Bot, file_id: str, *, file_size: int | None = None
 
 
 def encode_image_data_url(raw: bytes | bytearray, *, max_side: int = CHAT_IMAGE_MAX_SIDE) -> str:
-    """Validate, orient, resize and re-encode an image to a metadata-free JPEG data URL."""
+    return f"data:image/jpeg;base64,{encode_jpeg_base64(raw, max_side=max_side)}"
+
+
+def encode_jpeg_base64(raw: bytes | bytearray, *, max_side: int = CHAT_IMAGE_MAX_SIDE) -> str:
+    """Validate, orient, resize and re-encode as a metadata-free JPEG."""
     if len(raw) > MAX_IMAGE_BYTES:
         raise ValueError("请发 10 MB 以内的图片。")
     try:
@@ -53,7 +57,6 @@ def encode_image_data_url(raw: bytes | bytearray, *, max_side: int = CHAT_IMAGE_
             rgb.paste(rgba, mask=rgba.getchannel("A"))
             output = io.BytesIO()
             rgb.save(output, "JPEG", quality=88, optimize=True)
-            encoded = base64.b64encode(output.getvalue()).decode("ascii")
-            return f"data:image/jpeg;base64,{encoded}"
+            return base64.b64encode(output.getvalue()).decode("ascii")
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("请发有效的 JPG、PNG 或 WebP 静态图片。") from exc

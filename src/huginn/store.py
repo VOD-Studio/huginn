@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS drafts (
     tg_message_id INTEGER,
     tg_chat_id INTEGER,
     tg_thread_id INTEGER,
-    creator_id INTEGER
+    creator_id INTEGER,
+    quoted_image_id TEXT
 );
 CREATE INDEX IF NOT EXISTS drafts_by_message ON drafts (tg_message_id);
 """
@@ -87,6 +88,7 @@ class Draft:
     tg_chat_id: int | None = None
     tg_thread_id: int | None = None
     creator_id: int | None = None
+    quoted_image_id: str | None = None
 
 
 class Store:
@@ -109,6 +111,7 @@ class Store:
             ("drafts", "tg_chat_id", "INTEGER"),
             ("drafts", "tg_thread_id", "INTEGER"),
             ("drafts", "creator_id", "INTEGER"),
+            ("drafts", "quoted_image_id", "TEXT"),
         )
         for table, column, col_type in migrations:
             cols = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
@@ -262,11 +265,13 @@ class Store:
         tg_chat_id: int | None = None,
         tg_thread_id: int | None = None,
         creator_id: int | None = None,
+        quoted_image_id: str | None = None,
     ) -> Draft:
         cur = self.db.execute(
-            "INSERT INTO drafts (job_id, created_at, title, body, labels, tg_chat_id, tg_thread_id, creator_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (job_id, int(time.time()), title, body, json.dumps(labels), tg_chat_id, tg_thread_id, creator_id),
+            "INSERT INTO drafts (job_id, created_at, title, body, labels, tg_chat_id, tg_thread_id, creator_id, "
+            "quoted_image_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (job_id, int(time.time()), title, body, json.dumps(labels), tg_chat_id, tg_thread_id, creator_id,
+             quoted_image_id),
         )
         return self.get_draft(cur.lastrowid)
 
@@ -276,7 +281,7 @@ class Store:
         return Draft(
             row["id"], row["job_id"], row["title"], row["body"], json.loads(row["labels"]),
             row["status"], row["issue_url"], row["tg_message_id"],
-            row["tg_chat_id"], row["tg_thread_id"], row["creator_id"],
+            row["tg_chat_id"], row["tg_thread_id"], row["creator_id"], row["quoted_image_id"],
         )
 
     def get_draft(self, draft_id: int) -> Draft | None:

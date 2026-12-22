@@ -1,15 +1,18 @@
 """Direct issue drafting in private and group chats (natural language tool and /issue command)."""
 
 import asyncio
+import base64
 import io
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from PIL import Image
 from telegram.error import BadRequest
 
+from huginn.github import GitHub
 from huginn.spec import Range
 
 OWNER = 42
@@ -131,6 +134,100 @@ def test_natural_language_draft_with_context_and_photo_supports_revision(chat):
             updated = chat.bot.store.get_draft(1)
             assert updated.title == "[ui] 适配新图标风格（含深色模式）"
             assert updated.labels == ["enhancement", "needs-device"]
+
+    asyncio.run(run())
+
+
+def test_publish_quoted_image_after_confirmation_and_retry(chat, monkeypatch):
+    async def run():
+        gh = GitHub("test", "org/repo")
+        chat.bot.github = gh
+        chat.results["quoted.jpg"] = make_image()
+        reply = {
+            "message_id": 77, "date": 150, "chat": {"id": OWNER, "type": "private"},
+            "photo": photo("quoted"),
+        }
+        requests = []
+        uploaded = None
+        issues = []
+
+        async def request(req, **kwargs):
+            nonlocal uploaded
+            requests.append(req)
+            path = req.url.path
+            if "/git/ref/" in path:
+                return httpx.Response(200 if uploaded else 404, request=req)
+            if path.endswith("/commits/HEAD"):
+                return httpx.Response(200, text="a" * 40, request=req)
+            data = json.loads(req.content) if req.content else {}
+            if path.endswith("/git/refs"):
+                assert data == {"ref": "refs/heads/huginn-issue-images", "sha": "a" * 40}
+                return httpx.Response(201, request=req)
+            if "/contents/screenshots/" in path:
+                info = {"type": "file", "html_url": "https://github.com/org/repo/blob/huginn-issue-images/img.jpg"}
+                if req.method == "GET":
+                    assert path == uploaded and req.url.params["ref"] == "huginn-issue-images"
+                    return httpx.Response(200, json=info, request=req)
+                assert data["branch"] == "huginn-issue-images"
+                with Image.open(io.BytesIO(base64.b64decode(data["content"]))) as img:
+                    assert img.format == "JPEG" and img.size == (600, 400)
+                if uploaded:
+                    return httpx.Response(422, request=req)
+                uploaded = path
+                return httpx.Response(201, json={"content": info}, request=req)
+            assert path.endswith("/issues")
+            issues.append(data)
+            if len(issues) == 1:
+                return httpx.Response(503, json={"message": "unavailable"}, request=req)
+            return httpx.Response(201, json={"html_url": "https://github.com/org/repo/issues/1"}, request=req)
+
+        monkeypatch.setattr(gh.client, "send", request)
+        async with chat.app:
+            chat.create.return_value = issue_json_response(body="截图说明")
+            await chat.send("/issue", reply_to_message=reply)
+            assert not requests
+            assert "不会打码" in chat.sent[-1]["text"]
+            publish = chat.sent[-1]["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
+            await chat.click(data=publish)
+            assert chat.bot.store.get_draft(1).status == "pending"
+            await chat.click(data=publish)
+            await chat.click(data=publish)
+            assert chat.bot.store.get_draft(1).status == "created"
+            assert len(issues) == 2 and issues[0] == issues[1]
+            assert issues[1]["body"] == (
+                "截图说明\n\n![引用的截图](https://github.com/org/repo/blob/huginn-issue-images/img.jpg?raw=true)"
+            )
+        await gh.close()
+
+    asyncio.run(run())
+
+
+def test_quoted_image_upload_failure_and_text_only(chat):
+    async def run():
+        gh = SimpleNamespace(
+            upload_issue_image=AsyncMock(side_effect=RuntimeError("denied")),
+            create_issue=AsyncMock(return_value="https://github.com/org/repo/issues/1"),
+        )
+        chat.bot.github = gh
+        chat.results["quoted.jpg"] = make_image()
+        reply = {
+            "message_id": 77, "date": 150, "chat": {"id": OWNER, "type": "private"},
+            "photo": photo("quoted"),
+        }
+        async with chat.app:
+            chat.create.return_value = issue_tool_response(body="文字说明")
+            await chat.send("创建一个 issue", reply_to_message=reply)
+            keyboard = chat.sent[-1]["reply_markup"]["inline_keyboard"]
+            await chat.click(data=keyboard[1][0]["callback_data"])
+            gh.create_issue.assert_not_awaited()
+            assert chat.bot.store.get_draft(1).status == "pending"
+            await chat.click()
+            assert gh.create_issue.await_args.args[1] == "文字说明"
+            await chat.send("创建一个 issue", reply_to_message={**reply, "has_protected_content": True})
+            await chat.click(data="d:2:image")
+            assert chat.bot.store.get_draft(2).status == "pending"
+            gh.upload_issue_image.assert_awaited_once()
+            gh.create_issue.assert_awaited_once()
 
     asyncio.run(run())
 
