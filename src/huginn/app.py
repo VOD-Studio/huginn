@@ -433,6 +433,7 @@ class Huginn:
         self.github = github or (GitHub(cfg.github_token, cfg.github_repo) if cfg.github_token else None)
         self._tasks: set[asyncio.Task] = set()
         self.access = Access(cfg, self.groups)
+        self._welcome_after = 0.0
         self.panel = Panel()
         self.usage = Usage(self.groups, cfg)
         if isinstance(self.llm, Summarizer):
@@ -485,6 +486,9 @@ class Huginn:
         private = filters.ChatType.PRIVATE
         groups = filters.ChatType.GROUPS
         app.add_handler(ChatMemberHandler(self.on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+        if self.cfg.welcome_chat_id:
+            app.add_handler(ChatMemberHandler(self.on_join, ChatMemberHandler.CHAT_MEMBER))
+            app.add_handler(MessageHandler(groups & filters.UpdateType.MESSAGE & filters.StatusUpdate.NEW_CHAT_MEMBERS, self.on_join))
         for user_id, admin in self.admins.items():
             incoming = filters.User(user_id=user_id) & ~filters.SenderChat.ALL & filters.UpdateType.MESSAGE
             owner = incoming & ~filters.FORWARDED
@@ -699,6 +703,42 @@ class Huginn:
         )
 
     # group membership
+
+    async def on_join(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat
+        if chat.id != self.cfg.welcome_chat_id or not self.groups.is_enabled(chat.id):
+            return
+        if change := update.chat_member:
+            old, new = change.old_chat_member, change.new_chat_member
+            was_present = old.status in PRESENT and (old.status != ChatMemberStatus.RESTRICTED or old.is_member)
+            present = new.status in PRESENT and (new.status != ChatMemberStatus.RESTRICTED or new.is_member)
+            if was_present or not present or new.user.is_bot:
+                return
+        elif not any(not user.is_bot for user in update.message.new_chat_members):
+            return
+
+        # A single join may produce both a membership transition and a service
+        # message. Reserve the window before awaiting Telegram, also covering bursts.
+        now = time.monotonic()
+        if now < self._welcome_after:
+            return
+        self._welcome_after = now + 30
+        repo = f"https://github.com/{self.cfg.github_repo}"
+        await context.bot.send_message(
+            chat.id,
+            "欢迎加入 ArkClash 用户群！\n\n"
+            "刚开始用？点下方按钮下载，或发 /download 查看正式版和测试版。\n"
+            "遇到问题？发 /diagnose 加上故障描述，我会带你逐步排查。\n"
+            "想反馈 Bug 或建议？发 /issue 加上具体情况，确认草稿后才会公开提交。\n\n"
+            "反馈时请注明设备型号、HarmonyOS 和 ArkClash 版本。截图请先打码，"
+            "不要在群里发订阅链接、节点密码或完整配置。",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("下载 ArkClash", url=f"{repo}/releases"),
+                InlineKeyboardButton("查看已有问题", url=f"{repo}/issues"),
+            ]]),
+            link_preview_options=NO_PREVIEW,
+            disable_notification=True,
+        )
 
     async def on_my_chat_member(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         change = update.my_chat_member
@@ -2171,5 +2211,5 @@ def main() -> None:
     except ConfigError as e:
         sys.exit(f"config error: {e}")
     Huginn(cfg).build().run_polling(
-        allowed_updates=["message", "edited_message", "callback_query", "my_chat_member"],
+        allowed_updates=["message", "edited_message", "callback_query", "my_chat_member", "chat_member"],
     )

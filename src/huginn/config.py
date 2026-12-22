@@ -77,6 +77,7 @@ class Config:
     max_summary_images: int = 20
     fast_model: str | None = None
     web_model: str | None = None
+    welcome_chat_id: int = 0
 
     @property
     def admin_ids(self) -> frozenset[int]:
@@ -103,6 +104,7 @@ class Config:
             model=_str("OPENAI_MODEL", "gpt-6.1-terra"),
             fast_model=_str("OPENAI_FAST_MODEL"),
             web_model=_str("OPENAI_WEB_MODEL"),
+            welcome_chat_id=_int("HUGINN_WELCOME_CHAT_ID", 0),
             image_model=_str("OPENAI_IMAGE_MODEL", "gpt-image-2.5-sunburst"),
             reasoning_effort=_str("OPENAI_REASONING_EFFORT", "high"),
             github_token=_str("GITHUB_TOKEN"),

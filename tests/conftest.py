@@ -136,7 +136,7 @@ def chat(monkeypatch, request):
             "chat_instance": "x", "message": message, "data": callback,
         })
 
-    yield SimpleNamespace(app=app, bot=bot, send=send, sent=sent, create=create, generate=generate,
+    yield SimpleNamespace(app=app, bot=bot, send=send, sent=sent, create=create, generate=generate, dispatch=dispatch,
                           click=click, messages=messages, calls=calls, results=results)
     for admin in bot.admins.values():
         admin.store.close()
