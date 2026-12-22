@@ -242,6 +242,27 @@ def test_albums_merge_for_chat_and_record_when_unaddressed(chat):
 # /s summaries and draft revisions with images
 
 
+def test_group_summary_combines_feedback_with_verified_reporter_count(chat):
+    async def run():
+        chat.bot.store.enable_chat(-1, "群聊")
+        async with chat.app:
+            first = await chat.send("开 TUN 闪退", -1, user=123)
+            second = await chat.send("我也闪退", -1, user=456)
+            chat.create.return_value = analysis_response(issues=[
+                {"title": "[vpn] 开 TUN 闪退", "body": "启动后", "labels": ["bug"],
+                 "missing": ["设备型号", "系统版本"], "risks": [], "source_ids": [first]},
+                {"title": "[vpn] 开 TUN 闪退", "body": "Mate 70", "labels": ["bug"],
+                 "missing": ["系统版本"], "risks": [], "source_ids": [second]},
+            ])
+            await chat.send("/s", -1)
+            draft = chat.bot.store.get_draft(1)
+            assert "2 位用户提及" in draft.body and "Mate 70" in draft.body and "启动后" in draft.body
+            assert "请回复这条草稿补充：系统版本。" in chat.sent[-1]["text"]
+            assert chat.bot.store.get_draft(2) is None
+
+    asyncio.run(run())
+
+
 def test_group_summary_and_draft_revision_include_images_with_cap_and_fallback(chat):
     async def run():
         chat.bot.cfg = replace(chat.bot.cfg, max_summary_images=2)

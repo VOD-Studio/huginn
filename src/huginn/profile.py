@@ -63,11 +63,30 @@ PROFILE_COMMANDS = {
 }
 COMMANDS = {
     "chat": "向 AI 提问", "new": "开始新对话", "s": "总结群聊或收件箱",
+    "panel": "打开控制面板", "stop": "停止当前回答", "kb": "查询项目知识库", "usage": "查看 AI 用量",
+    "diagnose": "逐步排查 ArkClash 故障", "check": "回复 Clash YAML 文件检查配置", "download": "下载最新正式版或测试版",
+    "repair": "私聊回复 YAML 生成修复副本", "match": "私聊回复配置模拟域名或 IP 规则",
+    "crash": "分析崩溃堆栈", "web": "联网搜索并提供来源", "vote": "发起功能需求投票", "rank": "查看需求排行榜",
+    "voice": "回复语音提问或起草 Issue", "transcribe": "回复语音转写文字",
+    "builds": "查看或订阅 GitHub 构建通知", "buildlog": "分析指定构建的失败日志", "artifacts": "查看或订阅测试包",
+    "memory": "查看私聊长期记忆", "remember": "保存设备、系统、配置或偏好", "forget": "删除长期记忆",
+    "daily": "查看或订阅项目简报", "changelog": "整理版本更新日志",
+    "access": "查看聊天权限", "grant": "授权聊天用户", "revoke": "撤销聊天权限", "release": "管理版本推送",
     "issue": "直接起草 GitHub issue", "issues": "查看我提交的 issue", "edit": "编辑已提交的 GitHub issue",
+    "log": "回复运行日志，分析并起草 issue",
+    "search": "搜索 GitHub issue", "detail": "查看 issue 与讨论", "comment": "追加评论",
+    "close": "关闭 issue", "reopen": "重新打开 issue",
+    "subscribe": "订阅 issue 通知", "unsubscribe": "取消订阅",
     "status": "查看状态", "clear": "清空收件箱", "help": "使用说明",
     **PROFILE_COMMANDS,
 }
-DEFAULT_MENU = ("chat", "new", "s", "issue", "issues", "edit", "status", "clear", "profile", "help")
+DEFAULT_MENU = (
+    "panel", "chat", "stop", "new", "kb", "usage", "access", "grant", "revoke", "release",
+    "diagnose", "check", "download", "memory", "remember", "forget", "daily", "changelog",
+    "repair", "match", "crash", "web", "voice", "transcribe", "vote", "rank", "artifacts", "builds", "buildlog",
+    "s", "issue", "issues", "edit", "log", "search", "detail", "comment", "close", "reopen",
+    "subscribe", "unsubscribe", "status", "clear", "profile", "help",
+)
 TEXT_FIELDS = {
     "setname": ("显示名称", 64),
     "setbio": ("个人简介", 120),

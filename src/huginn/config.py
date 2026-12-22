@@ -75,6 +75,8 @@ class Config:
     extra_chat_ids: frozenset[int] = frozenset()
     extra_admin_ids: frozenset[int] = frozenset()
     max_summary_images: int = 20
+    fast_model: str | None = None
+    web_model: str | None = None
 
     @property
     def admin_ids(self) -> frozenset[int]:
@@ -99,6 +101,8 @@ class Config:
             openai_api_key=_required("OPENAI_API_KEY"),
             openai_base_url=_str("OPENAI_BASE_URL"),
             model=_str("OPENAI_MODEL", "gpt-6.1-terra"),
+            fast_model=_str("OPENAI_FAST_MODEL"),
+            web_model=_str("OPENAI_WEB_MODEL"),
             image_model=_str("OPENAI_IMAGE_MODEL", "gpt-image-2.5-sunburst"),
             reasoning_effort=_str("OPENAI_REASONING_EFFORT", "high"),
             github_token=_str("GITHUB_TOKEN"),

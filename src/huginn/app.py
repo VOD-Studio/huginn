@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import html
 import logging
+import secrets
 import sys
 import time
 from collections import defaultdict, deque
@@ -46,6 +47,7 @@ from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
@@ -54,11 +56,21 @@ from telegram.ext import (
     filters,
 )
 
+from .actions import IssueActions
+from .browse import COMMANDS as BROWSE_COMMANDS, IssueBrowser, browse_request
+from .builds import Builds
+from .clash import config_tool, inspect_config, is_config
+from .crash import handle_crash, is_crash
 from .config import Config, ConfigError
+from .control import Access, Panel
+from .diagnosis import Diagnosis
+from .duplicates import DuplicateChoice, similar_issues
 from .edits import IssueEdit, edit_request
 from .github import GitHub, GitHubError, IssueConflict
-from .issues import issue_page, issue_scope
-from .llm import IssueDraft, Summarizer
+from .issues import SCOPES, issue_page, issue_scope, parse_scope
+from .knowledge import Knowledge
+from .llm import IssueDraft, Summarizer, privacy_warning
+from .logs import handle_log, is_log
 from .media import (
     SUMMARY_IMAGE_MAX_SIDE,
     download_image,
@@ -66,6 +78,8 @@ from .media import (
     encode_jpeg_base64,
     image_attachment,
 )
+from .memory import Memory
+from .notifications import Notifications
 from .profile import (
     COMMANDS,
     PROFILE_COMMANDS,
@@ -75,9 +89,16 @@ from .profile import (
     owner_private,
 )
 from .redact import redact
+from .releases import Releases
+from .reports import Reports
 from .spec import Range, SpecError, parse_range
 from .store import Draft, Store
+from .streaming import Streams
+from .usage import Usage, UsageLimit
 from .transcript import ChatLine, build_entries
+from .voice import handle_voice
+from .votes import Votes
+from .web import public_query
 
 log = logging.getLogger("huginn")
 
@@ -90,19 +111,40 @@ PRESENT = (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberSt
 GONE = (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
 STATUS_TEXT = {
     "created": "已经创建过了",
+    "commented": "已追加到已有 issue",
     "cancelled": "已经取消了",
     "creating": "正在创建",
     "revising": "正在重写",
 }
 
 CHAT_HELP = """<b>Huginn · AI 聊天与 issue</b>
+/panel 打开私聊控制面板，/usage 查看个人用量。/kb 问题 查询项目资料。/stop 停止当前回答。
+/web 关键词 — 联网搜索公开资料，结果附来源。私聊发语音提问，或回复语音用 /transcribe 转写、/issue 起草。
+/repair — 私聊回复 YAML 返回修复副本。/match example.org — 私聊回复配置模拟规则。
+/crash — 回复崩溃日志或附上堆栈分析。/vote 需求 — 发起投票，/rank 查看排行榜。
+私聊 /artifacts 查看测试包，/artifacts on 或 off 订阅或退订自动分发。
+/diagnose 故障描述 — 逐步排查。私聊发送 Clash YAML 文件或回复文件发 /check，在本地检查。
+/download — 查看正式版、测试版下载。收到修复版本通知后约两天会私聊回访。
+/memory — 查看或删除私聊长期记忆。只记住你用 /remember 明确指定的资料。
 私聊直接发文字、图片或用 /chat 提问，也可以回复图片提问。群里 @我、回复我的消息，或发 /chat 问题（都可附带或回复图片），我会在原群公开回复。
 在私聊或群里都可以直接说「创建一个 issue，…」，或发 /issue 需求描述（可附带或回复图片/消息）生成待确认的 GitHub issue 草稿卡片；草稿支持点按钮 ✅ 创建、🔄 重新生成或 ✖️ 取消，回复草稿卡片（可附图片）可继续修改。群里的草稿仅发起人本人和管理员可操作。
-/issues — 私聊列出我提交的 issue，支持翻页、打开和编辑。管理员可用 /issues all 查看全部提交。
+遇到故障时我会参考已解决的 issue。回复草稿可补充缺失信息。截图可能含隐私，请先自行遮挡。
+/log — 回复日志文件分析故障并起草 issue。私聊也可直接发 .log 或 .txt（UTF-8，最多 2 MB）。
+创建前会查找相似 issue，可选择追加评论或继续新建。
+/issues — 私聊列出我的提交，加 open 或 closed 筛选。管理员可用 /issues all 查看全部提交。
+/search 关键词 — 搜索仓库 issue。/detail 123 — 查看正文和讨论。
+/comment 123 内容 — 追加评论。/close 123 原因、/reopen 123 — 关闭、重新打开自己的 issue（管理员不限）。
+/subscribe 123、/unsubscribe 123 — 订阅或取消新评论和状态通知。自己的提交默认订阅。
 /edit 123 修改说明 — 编辑自己通过我提交的 issue，管理员可编辑本仓库所有 issue。可附带或回复截图，预览后确认才会更新。也可以直接回复「已创建」卡片。
 每个人的对话按私聊、群和话题分开。/new 只清空你在当前对话里的上下文。"""
 
 HELP = CHAT_HELP + """
+
+<b>权限和版本</b>
+回复群成员消息用 /grant 或 /revoke，也可私聊加数字 ID。私聊确认后生效，/access 查看名单。
+在已启用的群或话题用 /release on 开启正式版通知，/release off 关闭。/usage team 查看全员用量。
+私聊 /daily 查看简报，/daily on 或 off 订阅或退订。/changelog 自动整理版本更新日志。
+私聊 /builds 查看构建，/builds on 或 off 管理通知与失败分析。/buildlog 运行编号 分析失败日志。
 
 <b>管理我（仅限私聊）</b>
 /profile 查看资料和操作命令。也可以说「把你的名字改成渡鸦」「给自己写一段简介并设置」。
@@ -370,6 +412,17 @@ def draft_keyboard(draft: Draft) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+class MeteredApplication(Application):
+    def __init__(self, usage: Usage, **kwargs):
+        super().__init__(**kwargs)
+        self.usage = usage
+
+    async def process_update(self, update: object) -> None:
+        user = update.effective_user if isinstance(update, Update) else None
+        with self.usage.actor(user.id if user else None):
+            await super().process_update(update)
+
+
 class Huginn:
     def __init__(self, cfg: Config, store: Store | None = None, llm: Summarizer | None = None, github: GitHub | None = None):
         self.cfg = cfg
@@ -379,13 +432,27 @@ class Huginn:
         self.profile = ProfileManager(cfg, self.store, self.llm)
         self.github = github or (GitHub(cfg.github_token, cfg.github_repo) if cfg.github_token else None)
         self._tasks: set[asyncio.Task] = set()
-        self._chat_users = filters.User(user_id=cfg.chat_user_ids) & ~filters.SenderChat.ALL
+        self.access = Access(cfg, self.groups)
+        self.panel = Panel()
+        self.usage = Usage(self.groups, cfg)
+        if isinstance(self.llm, Summarizer):
+            self.llm.usage = self.usage
+        self.knowledge = Knowledge(self.groups, cfg.github_repo)
+        self.memory = Memory(self.groups)
+        self.diagnosis = Diagnosis()
+        self.reports = Reports(cfg, self.groups)
+        self.builds = Builds(cfg, self.groups, self.access.users)
+        self.votes = Votes(cfg, self.groups, self.access.users)
+        self.streams = Streams()
         self._conversations: dict[tuple[int, int | None, int], Conversation] = defaultdict(Conversation)
         self._albums: dict[tuple[int, str], list[Message]] = {}
         self._album_delay = ALBUM_DELAY
         self._edits: dict[tuple[int, int], IssueEdit] = {}
         self._editing: set[int] = set()
         self._edit_prompts: dict[tuple[int, int], int] = {}
+        self.browser = IssueBrowser()
+        self.actions = IssueActions()
+        self._duplicates: dict[tuple[int, int, str], DuplicateChoice] = {}
 
         # Bind each admin's handlers once. Shared clients, group records and chat
         # locks stay on the same event loop. Never swap the active user on an update.
@@ -396,19 +463,25 @@ class Huginn:
             admin.store = self.groups.for_admin(user_id)
             admin.profile = ProfileManager(admin.cfg, self.groups, self.llm)
             self.admins[user_id] = admin
+        notifications = Notifications(cfg, [admin.store for admin in self.admins.values()], users=self.access.users)
+        releases = Releases(cfg, self.groups, notifications)
+        for admin in self.admins.values():
+            admin.notifications = notifications
+            admin.releases = releases
 
     # wiring
 
     def build(self) -> Application:
         app = (
             ApplicationBuilder()
+            .application_class(MeteredApplication, {"usage": self.usage})
             .token(self.cfg.bot_token)
             .concurrent_updates(True)
             .post_init(self._post_init)
             .post_shutdown(self._post_shutdown)
             .build()
         )
-        chat_user = self._chat_users & filters.UpdateType.MESSAGE & ~filters.FORWARDED
+        chat_user = self.access & filters.UpdateType.MESSAGE & ~filters.FORWARDED
         private = filters.ChatType.PRIVATE
         groups = filters.ChatType.GROUPS
         app.add_handler(ChatMemberHandler(self.on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
@@ -416,6 +489,10 @@ class Huginn:
             incoming = filters.User(user_id=user_id) & ~filters.SenderChat.ALL & filters.UpdateType.MESSAGE
             owner = incoming & ~filters.FORWARDED
             app.add_handler(CommandHandler(["s", "summarize"], admin.cmd_summarize, filters=owner))
+            app.add_handler(CommandHandler(["grant", "revoke", "release"], admin.cmd_admin_control, filters=owner & (groups | private)))
+            app.add_handler(CommandHandler(
+                ["access", "daily", "changelog", "builds", "buildlog"], admin.cmd_admin_control, filters=owner & private,
+            ))
             app.add_handler(CommandHandler("enable", admin.cmd_enable, filters=owner & groups))
             app.add_handler(CommandHandler("disable", admin.cmd_disable, filters=owner & groups))
             app.add_handler(CommandHandler("status", admin.cmd_status, filters=owner & private))
@@ -424,15 +501,29 @@ class Huginn:
             # A forwarded command is inbox material, never an instruction to the bot.
             inbox = incoming & private & (~filters.COMMAND | filters.FORWARDED)
             app.add_handler(MessageHandler(inbox, admin.on_private))
+        app.add_handler(CommandHandler(
+            ["panel", "stop", "kb", "usage", "download", "check", "diagnose"],
+            self.cmd_control, filters=chat_user & (private | groups),
+        ))
+        app.add_handler(CommandHandler(
+            ["repair", "match", "crash", "web", "vote", "rank", "voice", "transcribe"],
+            self.cmd_tools, filters=chat_user & (private | groups),
+        ))
+        app.add_handler(CommandHandler("artifacts", self.cmd_tools, filters=chat_user & private))
+        app.add_handler(CommandHandler(["memory", "remember", "forget"], self.cmd_memory, filters=chat_user & private))
         app.add_handler(CommandHandler("chat", self.cmd_chat, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler("issue", self.cmd_issue, filters=chat_user & (private | groups)))
+        app.add_handler(CommandHandler("log", self.cmd_log, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler("issues", self.cmd_issues, filters=chat_user & (private | groups)))
+        app.add_handler(CommandHandler(
+            [*BROWSE_COMMANDS, "comment", "close", "reopen"], self.cmd_issue_operation,
+            filters=chat_user & (private | groups),
+        ))
         app.add_handler(CommandHandler("edit", self.cmd_edit, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler("new", self.cmd_new, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=chat_user & private))
         app.add_handler(CallbackQueryHandler(self.on_callback))
-        # Other chat users have no access to draft replies, non-image attachments or the owner's inbox.
-        chat_media = filters.PHOTO | (filters.Document.IMAGE & ~filters.ANIMATION)
+        chat_media = filters.PHOTO | filters.VOICE | (filters.Document.ALL & ~filters.ANIMATION)
         app.add_handler(
             MessageHandler(chat_user & private & ~filters.COMMAND & (filters.TEXT | chat_media), self.on_chat_message)
         )
@@ -451,11 +542,19 @@ class Huginn:
         for user_id in self.admins:
             await self.set_commands(app.bot, user_id)
         self._spawn(self._prune_loop())
+        if self.github:
+            self._spawn(self.notifications.run(app.bot, self.github))
+            self._spawn(self.knowledge.run(self.github))
+            self._spawn(self.releases.run(app.bot, self.github))
+            self._spawn(self.reports.run(app.bot, self.github))
+            self._spawn(self.builds.run(app.bot, self.github, self.llm))
         log.info("huginn started as @%s, owner %s, model %s", app.bot.username, self.cfg.owner_id, self.cfg.model)
 
     async def _post_shutdown(self, app: Application) -> None:
         for task in self._tasks:
             task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
         if self.github:
             await self.github.close()
         for admin in self.admins.values():
@@ -467,7 +566,12 @@ class Huginn:
                 await self.admins[user_id or self.cfg.owner_id].profile.restore_menu(bot)
             else:
                 await bot.set_my_commands(
-                    [BotCommand(name, COMMANDS[name]) for name in ("chat", "new", "issue", "issues", "edit", "help")],
+                    [BotCommand(name, COMMANDS[name]) for name in (
+                        "panel", "stop", "kb", "usage",
+                        "diagnose", "check", "memory", "remember", "forget", "download",
+                        "repair", "match", "crash", "web", "voice", "transcribe", "vote", "rank", "artifacts",
+                        "chat", "new", "issue", "issues", "edit", "log", *BROWSE_COMMANDS, "comment", "close", "reopen", "help",
+                    )],
                     scope=BotCommandScopeChat(user_id),
                 )
         except TelegramError as e:
@@ -490,6 +594,10 @@ class Huginn:
             await asyncio.sleep(6 * 3600)
 
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if isinstance(context.error, UsageLimit) and isinstance(update, Update):
+            if isinstance(msg := update.effective_message, Message):
+                await msg.reply_text(str(context.error))
+            raise ApplicationHandlerStop
         log.error("error while handling an update", exc_info=context.error)
 
     # helpers
@@ -504,7 +612,7 @@ class Huginn:
     def _can_draft_issue(self, msg: Message) -> bool:
         return bool(
             msg.from_user
-            and msg.from_user.id in self.cfg.chat_user_ids
+            and msg.from_user.id in self.access.users
             and not msg.sender_chat
             and not msg.forward_origin
             and msg.chat.type in (ChatType.PRIVATE, ChatType.GROUP, ChatType.SUPERGROUP)
@@ -527,10 +635,10 @@ class Huginn:
     def _can_manage_draft(self, draft: Draft, user_id: int) -> bool:
         chat_id = self._draft_chat_id(draft)
         if chat_id > 0:
-            return user_id == chat_id and user_id in self.cfg.chat_user_ids
+            return user_id == chat_id and user_id in self.access.users
         if user_id in self.admins:
             return True
-        return draft.creator_id is not None and user_id == draft.creator_id and user_id in self.cfg.chat_user_ids
+        return draft.creator_id is not None and user_id == draft.creator_id and user_id in self.access.users
 
     def _draft_matches_message(self, draft: Draft, msg: Message) -> bool:
         if self._draft_chat_id(draft) != msg.chat_id:
@@ -691,7 +799,7 @@ class Huginn:
             and update.message
             and msg.forward_origin is None
             and image_attachment(msg) is not None
-            and self._chat_users.check_update(update)
+            and self.access.check_update(update)
         ):
             album = await self._collect_album(msg)
             if album is None:
@@ -711,7 +819,11 @@ class Huginn:
             for item in album:
                 self._record_group_message(item)
             return
-        if msg.forward_origin is None and self._chat_users.check_update(update):
+        if msg.forward_origin is None and self.access.check_update(update):
+            if update.message and msg.text and msg.reply_to_message and await self.diagnosis.reply(self, msg):
+                return
+            if update.message and await self._maybe_document(msg):
+                return
             if (photo := image_attachment(msg)) is not None:
                 cmd, rest = caption_command(msg, context.bot)
                 if cmd in ("issue", "edit"):
@@ -744,6 +856,159 @@ class Huginn:
         await self._try_delete(update.effective_message)
         self.groups.disable_chat(chat.id)
         await self.dm(context.bot, f"停止记录「{esc(chat.title)}」。已经记下的消息会按保留期自动删除。", parse_mode=ParseMode.HTML)
+
+    async def cmd_admin_control(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        command = msg.text[1:msg.entities[0].length].partition("@")[0].lower()
+        arg = msg.text[msg.entities[0].length:].strip()
+        if command == "access":
+            await self.panel.access_list(self, msg)
+        elif command in ("daily", "changelog"):
+            await self.reports.command(msg, self.github, command, arg, msg.from_user.id)
+        elif command in ("builds", "buildlog"):
+            await self.builds.command(msg, self.github, self.llm, msg.from_user.id, command, arg)
+        elif command in ("grant", "revoke"):
+            await self.panel.request_access(self, msg, arg, command == "grant")
+        elif msg.chat.type == ChatType.PRIVATE:
+            await msg.reply_text(self.releases.groups_text() + "\n在目标群或话题中发送 /release on 开启推送，/release off 关闭。")
+        elif arg not in ("on", "off"):
+            await msg.reply_text("用 /release on 在这里接收正式版推送，/release off 关闭本群推送。")
+        elif arg == "on" and not self.github:
+            await msg.reply_text("尚未配置 GitHub，无法开启版本推送。")
+        elif arg == "on" and not self.groups.is_enabled(msg.chat_id):
+            await msg.reply_text("请先用 /enable 启用本群。")
+        else:
+            self.releases.set_group(msg.chat_id, topic_id(msg), arg == "on")
+            await msg.reply_text("将在这里推送新的正式版，不补发历史版本。" if arg == "on" else "已关闭本群版本推送。")
+
+    async def cmd_control(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        user = msg.from_user.id
+        command = msg.text[1:msg.entities[0].length].partition("@")[0].lower()
+        if command == "panel":
+            await self.panel.show(self, msg)
+        elif command == "download":
+            await self.releases.download(msg, self.github, msg.text[msg.entities[0].length:].strip())
+        elif command == "check":
+            target = reply_target(msg)
+            if target and is_config(target):
+                await inspect_config(msg, target.document)
+            else:
+                await msg.reply_text("请回复未转发、未受保护的 .yaml 或 .yml 文件发送 /check。建议直接私聊上传，不要在群里发布配置。")
+        elif command == "diagnose":
+            app = self.admins.get(user, self) if msg.chat.type == ChatType.PRIVATE else self
+            await self.diagnosis.start(app, msg, msg.text[msg.entities[0].length:].strip())
+        elif command == "usage":
+            args = context.args or []
+            team = args[:1] == ["team"]
+            period = " ".join(args[1:] if team else args) or "month"
+            await self.panel.usage(self, msg, user, period, team=team)
+        elif command == "stop":
+            stopped = self.streams.stop(user, msg.chat_id, topic_id(msg))
+            await msg.reply_text("已停止生成。" if stopped else "当前没有正在生成的回答。")
+        elif command == "kb":
+            await self.ask_knowledge(msg, msg.text[msg.entities[0].length:].strip())
+
+    async def cmd_tools(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        end = msg.entities[0].length
+        command = msg.text[1:end].partition("@")[0].lower()
+        arg = msg.text[end:].strip()
+        reply = reply_target(msg)
+        if command in ("vote", "rank"):
+            await self.votes.command(msg, command, arg)
+        elif command == "artifacts":
+            await self.builds.command(msg, self.github, self.llm, msg.from_user.id, command, arg)
+        elif command == "web":
+            await self.ask_web(msg, arg)
+        elif command in ("repair", "match"):
+            if msg.chat.type != ChatType.PRIVATE:
+                await msg.reply_text("为保护配置隐私，请私聊我使用此命令。")
+            elif not reply or not is_config(reply):
+                await msg.reply_text("请在私聊回复未转发、未受保护的 YAML 文件发送 /repair 或 /match example.org。")
+            else:
+                await config_tool(msg, reply.document, command, arg)
+        elif command == "crash":
+            if reply and (reply.forward_origin or reply.has_protected_content or is_config(reply)):
+                await msg.reply_text("请提供未转发、未受保护的崩溃日志，不要发送配置文件。")
+                return
+            text = "\n".join(filter(None, (reply.text if reply else None, arg)))
+            await handle_crash(self, msg, reply.document if reply else None, text)
+        elif command in ("voice", "transcribe"):
+            mode = "transcribe" if command == "transcribe" else arg.lower() or "chat"
+            await self._voice_reply(msg, mode)
+
+    async def _voice_reply(self, msg: Message, mode: str) -> None:
+        reply = reply_target(msg)
+        if (not reply or not reply.voice or reply.forward_origin or reply.has_protected_content
+                or mode not in {"chat", "transcribe", "issue"}):
+            await msg.reply_text("请回复未转发、未受保护的语音，使用 /voice、/voice issue 或 /transcribe。")
+            return
+        target = self.admins.get(msg.from_user.id, self) if msg.chat.type == ChatType.PRIVATE else self
+        await handle_voice(target, msg, reply.voice, mode)
+
+    async def ask_web(self, msg: Message, arg: str) -> None:
+        try:
+            query = public_query(arg)
+        except ValueError as exc:
+            await msg.reply_text(str(exc))
+            return
+        async with self.conversation(msg).lock:
+            if msg.from_user.id not in self.access.users:
+                return
+            try:
+                await self.streams.generate(msg, topic_id(msg), lambda emit: self.llm.search_web(query))
+            except (OpenAIError, RuntimeError, ValueError) as exc:
+                log.warning("web search failed (%s)", type(exc).__name__)
+                await msg.reply_text("联网搜索暂不可用，请确认当前服务和模型支持 Responses 的 web_search 工具。")
+
+    async def cmd_memory(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        command = msg.text[1:msg.entities[0].length].partition("@")[0].lower()
+        arg = msg.text[msg.entities[0].length:].strip()
+        await self.manage_memory(msg, command, arg)
+
+    async def manage_memory(self, msg: Message, command: str, arg: str) -> None:
+        uid = msg.from_user.id
+        if command == "remember":
+            text = self.memory.save(uid, arg)
+        elif command == "forget":
+            try:
+                text = self.memory.forget(uid, arg)
+            except ValueError as exc:
+                await msg.reply_text(str(exc))
+                return
+            # Previously personalized answers may still be present in private turn history.
+            for (chat, topic, user), conversation in self._conversations.items():
+                if chat == user == uid:
+                    self.streams.stop(uid, chat, topic)
+                    conversation.clear()
+            self.diagnosis.clear(uid)
+        else:
+            await self.panel.show_memory(self, msg, uid)
+            return
+        await msg.reply_text(text, link_preview_options=NO_PREVIEW)
+
+    async def refresh_knowledge(self, msg: Message) -> None:
+        if not self.github:
+            await msg.reply_text("未配置 GitHub，无法更新知识库。")
+            return
+        await msg.reply_text(await self.knowledge.refresh(self.github))
+
+    async def ask_knowledge(self, msg: Message, question: str) -> None:
+        if not question:
+            await msg.reply_text(f"{self.knowledge.stats()}\n用 /kb 问题 查询项目资料。")
+            return
+        async with self.conversation(msg).lock:
+            if msg.from_user.id not in self.access.users:
+                return
+            try:
+                await self.streams.generate(
+                    msg, topic_id(msg), lambda emit: self.knowledge.answer(self.llm, redact(question)),
+                )
+            except (OpenAIError, RuntimeError, ValueError) as exc:
+                log.warning("knowledge query failed (%s)", type(exc).__name__)
+                await msg.reply_text("暂时无法查询项目资料，请稍后再试。")
 
     # AI chat
 
@@ -794,6 +1059,8 @@ class Huginn:
 
     async def on_chat_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
+        if await self._maybe_document(msg):
+            return
         if msg.text is not None:
             if (draft := self._reply_draft(msg, context.bot)) is not None:
                 await self._handle_draft_reply(context.bot, msg, draft, msg.text.strip())
@@ -835,21 +1102,34 @@ class Huginn:
         msg = update.effective_message
         # Only the command is ASCII. Keep line breaks and indentation in the question.
         target = self.admins.get(msg.from_user.id, self) if msg.chat.type == ChatType.PRIVATE else self
-        await target.chat(msg, msg.text[msg.entities[0].length :].strip())
+        question = msg.text[msg.entities[0].length :].strip()
+        if not question and (reply := reply_target(msg)) and reply.voice:
+            await self._voice_reply(msg, "chat")
+            return
+        await target.chat(msg, question)
 
     async def chat(
-        self, msg: Message, question: str, media: list[PhotoSize | Document] | None = None,
+        self, msg: Message, question: str, media: list[PhotoSize | Document] | None = None, *, voice_input: bool = False,
     ) -> None:
-        reply = reply_target(msg)
+        # A transcription is a question, never an instruction to execute a bot action.
+        reply = None if voice_input else reply_target(msg)
         if reply and msg.chat.type == ChatType.PRIVATE:
+            if await self.diagnosis.reply(self, msg) or await self.panel.reply(self, msg):
+                return
             number = self._edit_prompts.get((msg.chat_id, reply.message_id))
             if number is not None:
                 await self._preview_edit(msg, number, question, media or ())
                 return
-        if not media and (scope := issue_scope(question)):
-            await self._show_issues(msg, scope)
-            return
-        if request := edit_request(question):
+        if not media and not voice_input:
+            if await self.actions.handle(self, msg, question):
+                return
+            if scope := issue_scope(question):
+                await self._show_issues(msg, scope)
+                return
+            if browse := browse_request(question):
+                await self.browser.handle(self, msg, *browse)
+                return
+        if not voice_input and (request := edit_request(question)):
             await self._preview_edit(msg, *request, media or ())
             return
         chat_media = list(media) if media else []
@@ -863,8 +1143,8 @@ class Huginn:
         if not question and not chat_media:
             await msg.reply_text("请写上问题，例如 /chat 你能做什么？")
             return
-        allow_profile = owner_private(msg, self.cfg.owner_id)
-        allow_issue = self._can_draft_issue(msg)
+        allow_profile = not voice_input and owner_private(msg, self.cfg.owner_id)
+        allow_issue = not voice_input and self._can_draft_issue(msg)
         # A newer picture can arrive while the model is thinking.
         avatar_media = (chat_media[0] if chat_media else self.profile.photo_source(msg)) if allow_profile else None
         conversation = self.conversation(msg)
@@ -889,16 +1169,28 @@ class Huginn:
                     log.warning("chat image download failed (%s)", type(e).__name__)
                     await msg.reply_text("暂时无法从 Telegram 下载图片，请稍后再试。")
                     return
+            if msg.from_user.id not in self.access.users:
+                return
             question = redact(question) if question else ""
-            try:
-                result = await self.llm.chat(
+
+            async def generate(emit):
+                return await self.llm.chat(
                     conversation.history(),
                     question,
                     images=encoded_images,
                     allow_profile=allow_profile,
                     allow_issue=allow_issue,
                     has_photo=avatar_media is not None,
+                    github=self.github,
+                    knowledge=self.knowledge if self.knowledge.ready() else None,
+                    memory=self.memory.context(msg.from_user.id) if msg.chat.type == ChatType.PRIVATE else "",
+                    emit=emit,
                 )
+
+            try:
+                result = await self.streams.generate(msg, topic_id(msg), generate)
+                if result is None:
+                    return
             except (OpenAIError, RuntimeError, ValueError) as e:
                 log.warning("AI chat failed (%s)", type(e).__name__)
                 await msg.reply_text("AI 暂时无法回答，请稍后再试。")
@@ -914,18 +1206,78 @@ class Huginn:
                 )
                 answer = redact(await self._publish_direct_draft(msg, result, material, image_refs))
             else:
-                answer = redact(result)
-                for part in split_text(answer):
-                    await msg.reply_text(part, link_preview_options=NO_PREVIEW)
+                answer = result
             stored_q = question or ("[图片]" if len(encoded_images) == 1 else f"[{len(encoded_images)}张图片]")
             conversation.remember(stored_q, answer, self.cfg.chunk_chars, images=encoded_images)
 
+    async def cmd_log(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        reply = reply_target(msg)
+        if reply and is_config(reply):
+            await msg.reply_text("这是配置文件，请用 /check 在本地检查，不要作为日志提交。")
+            return
+        if not reply or not reply.document or reply.forward_origin or reply.has_protected_content:
+            await msg.reply_text("请回复未转发、未受保护的 UTF-8 日志文件发送 /log（最多 2 MB）。")
+            return
+        target = self.admins.get(msg.from_user.id, self) if msg.chat.type == ChatType.PRIVATE else self
+        await handle_log(target, msg, reply.document, msg.text[msg.entities[0].length :].strip())
+
+    async def _maybe_document(self, msg: Message) -> bool:
+        private = msg.chat.type == ChatType.PRIVATE
+        if msg.voice and not msg.forward_origin and not msg.has_protected_content:
+            command, _ = caption_command(msg, msg.get_bot())
+            if command in ("chat", "issue", "transcribe") or (private and command is None):
+                await handle_voice(self, msg, msg.voice, command or "chat")
+                return True
+            return False
+        if is_config(msg):
+            command, arg = caption_command(msg, msg.get_bot())
+            if command in ("repair", "match"):
+                if private:
+                    await config_tool(msg, msg.document, command, arg)
+                else:
+                    await msg.reply_text("为保护配置隐私，请私聊我使用此命令。")
+            elif command == "check" or (private and command is None):
+                await inspect_config(msg, msg.document)
+            return True
+        if is_crash(msg):
+            command, arg = caption_command(msg, msg.get_bot())
+            if command == "crash" or (private and command is None):
+                await handle_crash(self, msg, msg.document, arg)
+            return True
+        if not is_log(msg):
+            return False
+        cmd, caption = caption_command(msg, msg.get_bot())
+        if cmd == "other_bot":
+            return True
+        if msg.chat.type != ChatType.PRIVATE and cmd != "log":
+            mentions = [
+                entity for entity, name in msg.parse_caption_entities([MessageEntity.MENTION]).items()
+                if name.lower() == f"@{msg.get_bot().username}".lower()
+            ]
+            if not mentions:
+                return False
+            caption = _strip_mentions(msg.caption, mentions)
+        await handle_log(self, msg, msg.document, caption)
+        return True
+
+    async def cmd_issue_operation(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        end = msg.entities[0].length
+        action = msg.text[1:end].split("@", 1)[0].lower()
+        arg = msg.text[end:].strip()
+        if action in BROWSE_COMMANDS:
+            await self.browser.handle(self, msg, action, arg)
+        elif not await self.actions.handle(self, msg, f"/{action} {arg}".strip()):
+            await msg.reply_text(f"用法：/{action} 123 内容或原因")
+
     async def cmd_issues(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
-        if context.args and context.args != ["all"]:
-            await msg.reply_text("用法：/issues，管理员可用 /issues all。")
+        scope = parse_scope(context.args or [])
+        if not scope:
+            await msg.reply_text("用法：/issues [open|closed]，管理员可用 /issues all [open|closed]。")
             return
-        await self._show_issues(msg, "all" if context.args else "mine")
+        await self._show_issues(msg, scope)
 
     async def _issue_page(self, user_id: int, scope: str, page: int):
         return await issue_page(
@@ -935,7 +1287,7 @@ class Huginn:
 
     async def _show_issues(self, msg: Message, scope: str) -> None:
         user_id = msg.from_user.id
-        if scope == "all" and user_id not in self.admins:
+        if scope.startswith("all") and user_id not in self.admins:
             await msg.reply_text("只有管理员可以查看全部提交。用 /issues 查看自己的提交。")
             return
         text, keyboard = await self._issue_page(user_id, scope, 0)
@@ -954,9 +1306,9 @@ class Huginn:
         msg = query.message
         action, _, value = rest.partition(":")
         if (
-            msg.chat.type != ChatType.PRIVATE or msg.chat_id != user_id or user_id not in self.cfg.chat_user_ids
-            or action not in ("mine", "all", "edit") or not value.isascii() or not value.isdecimal()
-            or len(value) > 10 or (action == "all" and user_id not in self.admins)
+            msg.chat.type != ChatType.PRIVATE or msg.chat_id != user_id or user_id not in self.access.users
+            or (action != "edit" and action not in SCOPES) or not value.isascii() or not value.isdecimal()
+            or len(value) > 10 or (action.startswith("all") and user_id not in self.admins)
         ):
             await query.answer("无法操作这个列表。", show_alert=True)
             return
@@ -1006,7 +1358,7 @@ class Huginn:
 
     def _can_edit_issue(self, user_id: int, number: int) -> bool:
         return user_id in self.admins or (
-            user_id in self.cfg.chat_user_ids
+            user_id in self.access.users
             and any(admin.store.owns_issue(user_id, self._issue_url(number)) for admin in self.admins.values())
         )
 
@@ -1038,6 +1390,9 @@ class Huginn:
             for index, photo in enumerate(media, 1):
                 raw = await download_image(msg.get_bot(), photo.file_id, file_size=photo.file_size)
                 images.append((f"补充截图 #{index}：", await asyncio.to_thread(encode_image_data_url, raw)))
+            if images and (risks := await self.llm.screenshot_risks(images)):
+                await msg.reply_text(privacy_warning(risks) + " 本次未更改 issue。")
+                return
             proposed = await self.llm.edit_issue(current, feedback, images) if feedback else current
         except (HTTPError, TelegramError, OpenAIError, RuntimeError, ValueError) as exc:
             log.warning("issue edit preview failed (%s)", type(exc).__name__)
@@ -1110,13 +1465,16 @@ class Huginn:
         msg = update.effective_message
         prompt = msg.text[msg.entities[0].length :].strip()
         target = self.admins.get(msg.from_user.id, self) if msg.chat.type == ChatType.PRIVATE else self
+        if not prompt and (reply := reply_target(msg)) and reply.voice:
+            await self._voice_reply(msg, "issue")
+            return
         await target.create_issue_draft(msg, prompt)
 
     async def create_issue_draft(
-        self, msg: Message, prompt: str, media: list[PhotoSize | Document] | None = None,
+        self, msg: Message, prompt: str, media: list[PhotoSize | Document] | None = None, *, include_reply: bool = True,
     ) -> None:
         chat_media = list(media) if media else []
-        reply = reply_target(msg)
+        reply = reply_target(msg) if include_reply else None
         reply_text = ""
         if reply:
             if reply_media := image_attachment(reply):
@@ -1173,6 +1531,8 @@ class Huginn:
         job_id = self.store.add_job("群聊直接创建" if is_group else "私聊直接创建", material, image_refs or None)
         reply = reply_target(msg)
         quoted = image_attachment(reply) if reply and not reply.has_protected_content else None
+        if quoted and (issue.risks or not any(fid == quoted.file_id for _, fid in image_refs or ())):
+            quoted = None
         draft = self.store.add_draft(
             job_id,
             issue.title,
@@ -1183,7 +1543,9 @@ class Huginn:
             creator_id=msg.from_user.id,
             quoted_image_id=quoted.file_id if quoted else None,
         )
-        await self.send_draft(msg.get_bot(), draft, reply_to_message_id=msg.message_id if is_group else None)
+        await self.send_draft(
+            msg.get_bot(), draft, reply_to_message_id=msg.message_id if is_group else None, guidance=issue.guidance(),
+        )
         labels = ", ".join(draft.labels) or "无"
         return (
             f"已生成 issue 草稿 #{draft.id}（等待点击确认，尚未提交到 GitHub）：\n"
@@ -1200,6 +1562,9 @@ class Huginn:
     # owner commands
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self.show_status(update.effective_message)
+
+    async def show_status(self, msg: Message) -> None:
         lines = ["<b>记录中的群</b>"]
         chats = self.groups.enabled_chats()
         for chat in chats:
@@ -1213,10 +1578,13 @@ class Huginn:
             + ("" if self.github else "（⚠️ 没配置 GITHUB_TOKEN，暂时不能建 issue）")
         )
         lines.append(f"<b>模型</b>：{esc(self.cfg.model)}，思考等级 {esc(self.cfg.reasoning_effort)}")
+        lines.append(f"<b>轻量聊天</b>：{esc(self.cfg.fast_model or self.cfg.model)}")
+        lines.append(f"<b>联网搜索</b>：{esc(self.cfg.web_model or self.cfg.model)}")
         lines.append(f"<b>保留</b>：{self.cfg.retention_days} 天")
-        if not context.bot.can_read_all_group_messages:
+        lines.append(esc(self.knowledge.stats()))
+        if not msg.get_bot().can_read_all_group_messages:
             lines.append("\n⚠️ 隐私模式开着：只有在我是管理员的群里才能看到普通消息。")
-        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
     async def cmd_clear(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         removed = self.store.clear_inbox()
@@ -1358,14 +1726,18 @@ class Huginn:
                 tg_chat_id=self.cfg.owner_id,
                 creator_id=self.cfg.owner_id,
             )
-            await self.send_draft(bot, draft)
+            await self.send_draft(bot, draft, guidance=issue.guidance())
         return True
 
-    async def send_draft(self, bot, draft: Draft, *, reply_to_message_id: int | None = None) -> None:
+    async def send_draft(
+        self, bot, draft: Draft, *, reply_to_message_id: int | None = None, guidance: str = "",
+    ) -> None:
         if self._draft_chat_id(draft) < 0:
             note = "<i>回复这条消息写修改意见，我会照着改（仅发起人或管理员可操作）。</i>"
         else:
             note = "<i>回复这条消息写修改意见，我会照着改。</i>"
+        if guidance:
+            note = f"<b>{esc(guidance)}</b>\n{note}"
         if not self.github:
             note += "\n⚠️ 没配置 GITHUB_TOKEN，暂时不能创建。"
         sent = await self._send_to_draft_chat(
@@ -1399,6 +1771,8 @@ class Huginn:
 
     async def on_private(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
+        if await self._maybe_document(msg):
+            return
         if msg.forward_origin is None and msg.text is not None:
             if (draft := self._reply_draft(msg, context.bot, include_legacy=True)) is not None:
                 await self._handle_draft_reply(context.bot, msg, draft, msg.text.strip())
@@ -1553,16 +1927,20 @@ class Huginn:
                 **revise_kwargs,
             )
         except Exception as e:
-            log.exception("revision failed")
             self.store.transition(draft_id, "revising", "pending")
-            detail = f"❌ 重写失败：{esc(e)}" if self._is_admin_private_draft(draft) else "❌ 重写失败，请稍后再试。"
+            if isinstance(e, UsageLimit):
+                detail = esc(e)
+            else:
+                log.exception("revision failed")
+                detail = f"❌ 重写失败：{esc(e)}" if self._is_admin_private_draft(draft) else "❌ 重写失败，请稍后再试。"
             await self.edit_draft(bot, draft, detail, buttons=True)
             return
         await self.edit_draft(bot, draft, "<i>↓ 已重写，见下面的新版本</i>", buttons=False)
         await self.send_draft(
             bot,
-            self.store.update_draft(draft_id, new.title, new.body, new.labels),
+            self.store.update_draft(draft_id, new.title, new.body, new.labels, remove_image=bool(new.risks)),
             reply_to_message_id=reply_to_message_id,
+            guidance=new.guidance(),
         )
 
     # buttons
@@ -1575,6 +1953,30 @@ class Huginn:
             return
         user_id = query.from_user.id
         kind, _, rest = (query.data or "").partition(":")
+        if kind == "vote":
+            await self.votes.callback(query, rest)
+            return
+        if kind in ("diag", "follow"):
+            if user_id not in self.access.users or msg.forward_origin or (msg.chat.type == ChatType.PRIVATE and msg.chat_id != user_id):
+                await query.answer("没有权限。", show_alert=True)
+            elif kind == "diag":
+                target = self.admins.get(user_id, self) if msg.chat.type == ChatType.PRIVATE else self
+                await self.diagnosis.callback(target, query, rest)
+            else:
+                await self.releases.callback(query, rest)
+            return
+        if kind == "ui":
+            await self.panel.callback(self.admins.get(user_id, self), query, rest)
+            return
+        if kind == "stop":
+            await self.streams.callback(query)
+            return
+        if kind == "b":
+            await self.browser.callback(self, query, rest)
+            return
+        if kind == "a":
+            await self.actions.callback(self, query, rest)
+            return
         if kind == "i":
             await self._issue_list_callback(query, rest)
             return
@@ -1588,7 +1990,7 @@ class Huginn:
             if admin := self.admins.get(user_id):
                 await admin.handle_callback(query, context)
                 return
-            if user_id in self.cfg.chat_user_ids and kind == "d":
+            if user_id in self.access.users and kind == "d":
                 await self.handle_draft_callback(query, context, rest)
                 return
             await query.answer()
@@ -1622,7 +2024,7 @@ class Huginn:
 
     async def handle_draft_callback(self, query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, rest: str) -> None:
         draft_str, _, action = rest.partition(":")
-        if action not in {"create", "image", "regen", "cancel"} or not draft_str.isdecimal():
+        if not draft_str.isdecimal() or len(draft_str) > 19:
             await query.answer()
             return
         draft_id = int(draft_str)
@@ -1634,7 +2036,19 @@ class Huginn:
         if not self._can_manage_draft(draft, query.from_user.id):
             await query.answer("只有发起人或管理员可以操作这个草稿。", show_alert=True)
             return
-        if action in {"create", "image"}:
+        if action.startswith("publish:"):
+            token, _, target = action.removeprefix("publish:").partition(":")
+            key = (msg.chat_id, msg.message_id, token)
+            choice = self._duplicates.get(key)
+            if (
+                not choice or choice.user_id != query.from_user.id or not target.isascii()
+                or not target.isdecimal() or len(target) > 10 or (int(target) and int(target) not in choice.numbers)
+            ):
+                await query.answer("选择已失效或不是你发起的，请重新查重。", show_alert=True)
+                return
+            del self._duplicates[key]
+            await self.create_issue(context.bot, query, draft_id, with_image=choice.with_image, target=int(target))
+        elif action in {"create", "image"}:
             await self.create_issue(context.bot, query, draft_id, with_image=action == "image")
         elif action == "regen":
             if draft.status != "pending":
@@ -1644,8 +2058,48 @@ class Huginn:
             await self.revise(context.bot, draft_id, None)
         elif action == "cancel":
             await self.cancel_draft(context.bot, query, draft_id)
+        else:
+            await query.answer()
 
-    async def create_issue(self, bot, query: CallbackQuery, draft_id: int, *, with_image: bool = False) -> None:
+    async def _check_duplicates(self, query: CallbackQuery, draft: Draft, with_image: bool) -> bool:
+        try:
+            matches = await similar_issues(self.github, draft.title)
+        except (GitHubError, HTTPError) as exc:
+            log.warning("issue search failed (%s)", type(exc).__name__)
+            matches = []
+            note = "暂时无法查重。可以重试，或确认跳过查重。"
+        else:
+            if not matches:
+                return False
+            note = "发现相似 issue。可将本草稿正文作为评论追加，或继续新建："
+        token = secrets.token_urlsafe(8)
+        prefix = f"d:{draft.id}:publish:{token}:"
+        rows = []
+        for issue in matches:
+            n = issue.number
+            state = "已关闭" if issue.state == "closed" else "开放中"
+            note += f'\n<a href="{esc(self._issue_url(n))}">#{n}</a> · {state} · {esc(issue.title[:75])}'
+            rows.append([InlineKeyboardButton(f"确认追加评论到 #{n}", callback_data=prefix + str(n))])
+        if with_image:
+            note += "\n新建或追加评论均会公开上传引用图，图中文字不会打码。"
+        rows.append([InlineKeyboardButton("确认继续新建", callback_data=prefix + "0")])
+        rows.append([
+            InlineKeyboardButton("重新查重", callback_data=f"d:{draft.id}:{'image' if with_image else 'create'}"),
+            InlineKeyboardButton("取消草稿", callback_data=f"d:{draft.id}:cancel"),
+        ])
+        key = (query.message.chat_id, query.message.message_id, token)
+        self._duplicates[key] = DuplicateChoice(query.from_user.id, with_image, tuple(i.number for i in matches))
+        asyncio.get_running_loop().call_later(900, self._duplicates.pop, key, None)
+        await query.edit_message_text(
+            render_draft(draft, note, buttons=False), parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(rows), link_preview_options=NO_PREVIEW,
+        )
+        return True
+
+    async def create_issue(
+        self, bot, query: CallbackQuery, draft_id: int, *, with_image: bool = False, target: int | None = None,
+    ) -> None:
+        """None checks duplicates; confirmed 0 creates, positive numbers append a comment."""
         draft = self.store.get_draft(draft_id)
         if draft is None:
             await query.answer("找不到这个草稿", show_alert=True)
@@ -1659,24 +2113,39 @@ class Huginn:
         if not self.store.transition(draft_id, "pending", "creating"):
             await query.answer(f"这个草稿{STATUS_TEXT.get(draft.status, '正在处理')}")
             return
-        await query.answer("正在创建…")
         try:
+            await query.answer("正在查重…" if target is None else "正在提交…")
+            if target is None and await self._check_duplicates(query, draft, with_image):
+                self.store.transition(draft_id, "creating", "pending")
+                return
             body = draft.body
             if with_image:
                 raw = await download_image(bot, draft.quoted_image_id)
                 jpeg = await asyncio.to_thread(encode_jpeg_base64, raw)
                 image_url = await self.github.upload_issue_image(jpeg)
                 body += f"\n\n![引用的截图]({image_url})"
-            url = await self.github.create_issue(draft.title, body, draft.labels)
+            if target:
+                url = await self.github.add_comment(target, body)
+            else:
+                url = await self.github.create_issue(draft.title, body, draft.labels)
         except Exception as e:
-            log.exception("creating issue failed")
+            log.exception("publishing draft failed")
             self.store.transition(draft_id, "creating", "pending")
-            detail = f"❌ 创建失败：{esc(e)}" if self._is_admin_private_draft(draft) else "❌ 创建失败，请稍后再试。"
+            operation = "追加评论" if target else "创建"
+            detail = f"❌ {operation}失败，请检查 GitHub 后再试。"
+            if self._is_admin_private_draft(draft) and isinstance(e, GitHubError):
+                detail += f"\n{esc(e)}"
             if with_image:
                 detail += "\n图片可能已上传。请检查仓库 Contents 写权限后重试，或仅文字创建。"
             await self.edit_draft(bot, draft, detail, buttons=True)
             return
+        if target:
+            self.store.transition(draft_id, "creating", "commented")
+            await self.edit_draft(bot, draft, f'已追加评论：<a href="{esc(url)}">#{target}</a>', buttons=False)
+            return
         self.store.mark_created(draft_id, url)
+        if draft.creator_id:
+            self.notifications.created(draft.creator_id, int(url.rsplit("/", 1)[-1]))
         log.info("created issue %s from draft %s", url, draft_id)
         await self.edit_draft(bot, draft, f'✅ 已创建：<a href="{esc(url)}">{esc(url)}</a>', buttons=False)
 

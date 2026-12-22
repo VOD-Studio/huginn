@@ -66,6 +66,9 @@ class FakeGitHub:
     def __init__(self):
         self.created = []
 
+    async def search_issues(self, query, **kwargs):
+        return [], False
+
     async def create_issue(self, title, body, labels):
         self.created.append((title, body, labels))
         return f"https://github.com/VOD-Studio/ArkClash/issues/{len(self.created)}"

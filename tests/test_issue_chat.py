@@ -40,20 +40,29 @@ def make_image(color="navy", fmt="PNG"):
     return buf.getvalue()
 
 
-def issue_tool_response(title="[ui] 设计新 App 图标", body="### 需求\n设计新图标并调研应用内切换", labels=None):
-    args = json.dumps({"title": title, "body": body, "labels": ["enhancement"] if labels is None else labels})
+def issue_tool_response(title="[ui] 设计新 App 图标", body="### 需求\n设计新图标并调研应用内切换", labels=None, **review):
+    args = json.dumps({"title": title, "body": body, "labels": ["enhancement"] if labels is None else labels,
+                       "missing": [], "risks": [], **review})
     call = SimpleNamespace(type="function_call", name="draft_issue", arguments=args)
     return SimpleNamespace(status="completed", output=[call], output_text="已在 GitHub 创建 #999")
 
 
-def issue_json_response(title="[ui] 设计新 App 图标", body="### 需求\n设计新图标", labels=None):
-    payload = {"title": title, "body": body, "labels": ["enhancement"] if labels is None else labels}
+def issue_json_response(title="[ui] 设计新 App 图标", body="### 需求\n设计新图标", labels=None, **review):
+    payload = {"title": title, "body": body, "labels": ["enhancement"] if labels is None else labels,
+               "missing": [], "risks": [], **review}
     return SimpleNamespace(status="completed", output_text=json.dumps(payload))
+
+
+def publishing_github(number):
+    return SimpleNamespace(
+        search_issues=AsyncMock(return_value=([], False)),
+        create_issue=AsyncMock(return_value=f"https://github.com/VOD-Studio/ArkClash/issues/{number}"),
+    )
 
 
 def test_natural_language_draft_issue_creates_confirmable_draft_and_submits(chat):
     async def run():
-        gh = SimpleNamespace(create_issue=AsyncMock(return_value="https://github.com/VOD-Studio/ArkClash/issues/42"))
+        gh = publishing_github(42)
         chat.bot.github = gh
         async with chat.app:
             chat.create.return_value = issue_tool_response(
@@ -65,7 +74,7 @@ def test_natural_language_draft_issue_creates_confirmable_draft_and_submits(chat
 
             params = chat.create.await_args.kwargs
             assert params["parallel_tool_calls"] is False
-            assert [t["name"] for t in params["tools"]] == ["bot_profile", "draft_issue"]
+            assert [t["name"] for t in params["tools"]] == ["bot_profile", "draft_issue", "search_resolved_issues"]
             assert "draft_issue" in params["instructions"]
 
             # Model's fake output_text must never be sent; a confirmable draft card is sent instead.
@@ -155,6 +164,8 @@ def test_publish_quoted_image_after_confirmation_and_retry(chat, monkeypatch):
             nonlocal uploaded
             requests.append(req)
             path = req.url.path
+            if path == "/search/issues":
+                return httpx.Response(200, json={"items": [], "total_count": 0}, request=req)
             if "/git/ref/" in path:
                 return httpx.Response(200 if uploaded else 404, request=req)
             if path.endswith("/commits/HEAD"):
@@ -206,6 +217,7 @@ def test_quoted_image_upload_failure_and_text_only(chat):
     async def run():
         gh = SimpleNamespace(
             upload_issue_image=AsyncMock(side_effect=RuntimeError("denied")),
+            search_issues=AsyncMock(return_value=([], False)),
             create_issue=AsyncMock(return_value="https://github.com/org/repo/issues/1"),
         )
         chat.bot.github = gh
@@ -368,9 +380,10 @@ def test_edit_screenshot_and_conflict(chat):
         async with chat.app:
             await chat.send("/edit 42", reply_to_message={**reply, "has_protected_content": True})
             assert "受保护" in chat.sent[-1]["text"]
+            chat.create.return_value = SimpleNamespace(status="completed", output_text='{"risks":[]}')
             await chat.send("/edit 42", reply_to_message=reply)
             assert "1 张截图" in chat.sent[-1]["text"]
-            chat.create.assert_not_awaited()
+            assert chat.create.await_args.kwargs["text"]["format"]["name"] == "screenshot_privacy"
             gh.upload_issue_image.assert_not_awaited()
             gh.get_issue.return_value = GitHubIssue(42, "已更新", "新内容", [], "v2", "open")
             await chat.click()
@@ -390,6 +403,78 @@ def test_edit_screenshot_and_conflict(chat):
             await chat.send("/edit 42 更新标题")
             await chat.click()
             assert "已发生变化" in chat.calls["editMessageText"][-1].parameters["text"]
+
+    asyncio.run(run())
+
+
+def test_missing_fields_change_on_reply_without_publishing_questions(chat):
+    async def run():
+        async with chat.app:
+            chat.create.return_value = issue_tool_response(
+                title="[vpn] 启动崩溃", body="启动崩溃", labels=["bug"], missing=["设备型号", "系统版本"],
+            )
+            await chat.send("创建 issue：启动就崩溃")
+            assert "请回复这条草稿补充：设备型号、系统版本。" in chat.sent[-1]["text"]
+            assert "复现步骤" not in chat.sent[-1]["text"]
+            chat.create.return_value = issue_json_response(body="Mate 70 启动崩溃", labels=["bug"], missing=["系统版本"])
+            await chat.send("Mate 70", reply=chat.messages[-1]["message_id"])
+            assert "请回复这条草稿补充：系统版本。" in chat.sent[-1]["text"]
+            assert "Mate 70" in chat.create.await_args.kwargs["input"]
+            chat.create.return_value = issue_json_response(body="Mate 70 鸿蒙 6 启动崩溃", labels=["bug"])
+            await chat.send("鸿蒙 6", reply=chat.messages[-1]["message_id"])
+            assert "请回复这条草稿补充" not in chat.sent[-1]["text"]
+            assert chat.bot.store.get_draft(1).body == "Mate 70 鸿蒙 6 启动崩溃"
+
+    asyncio.run(run())
+
+
+def test_sensitive_screenshot_cannot_be_published_or_added_to_existing_issue(chat):
+    async def run():
+        gh = publishing_github(99)
+        gh.get_issue = AsyncMock(return_value=GitHubIssue(42, "原题", "原文", [], "v1", "open"))
+        gh.upload_issue_image = AsyncMock()
+        chat.bot.github = gh
+        chat.results["screen.jpg"] = make_image()
+        reply = {
+            "message_id": 77, "date": 150, "chat": {"id": OWNER, "type": "private"}, "photo": photo("screen"),
+        }
+        risks = ["IP 地址", "订阅地址"]
+        async with chat.app:
+            chat.create.return_value = issue_json_response(risks=risks)
+            await chat.send("/issue", reply_to_message=reply)
+            assert "IP 地址、订阅地址" in chat.sent[-1]["text"]
+            assert "带引用图创建" not in str(chat.sent[-1]["reply_markup"])
+            await chat.click(data="d:1:image")
+            gh.create_issue.assert_not_awaited()
+            await chat.click()
+            gh.create_issue.assert_awaited_once()
+            assert "订阅地址" not in gh.create_issue.await_args.args[1]
+            chat.create.return_value = SimpleNamespace(status="completed", output_text=json.dumps({"risks": risks}))
+            await chat.send("/edit 42", reply_to_message=reply)
+            assert "遮挡" in chat.sent[-1]["text"] and not chat.sent[-1].get("reply_markup")
+            gh.upload_issue_image.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_historical_fix_reaches_chat_with_verified_source(chat):
+    async def run():
+        issue = GitHubIssue(12, "启动失败", "更新至 3.0 后恢复", [], "v1", "closed")
+        gh = SimpleNamespace(repo=chat.bot.cfg.github_repo, search_issues=AsyncMock(return_value=([issue], False)))
+        chat.bot.github = gh
+        request = SimpleNamespace(type="function_call", name="search_resolved_issues", arguments='{"keywords":"启动失败"}')
+        chat.create.side_effect = [
+            SimpleNamespace(status="completed", output=[request]),
+            SimpleNamespace(status="completed", output_text=json.dumps({
+                "answer": "之前的案例更新至 3.0 后恢复。", "citations": [{"source": 1, "quote": issue.body}],
+            })),
+        ]
+        async with chat.app:
+            await chat.send("启动失败，以前有人解决过吗？")
+            gh.search_issues.assert_awaited_once_with("启动失败", per_page=5, completed_only=True)
+            assert "tools" not in chat.create.await_args.kwargs
+            assert "3.0" in chat.sent[-1]["text"] and "/issues/12" in chat.sent[-1]["text"]
+            assert chat.bot.store.get_draft(1) is None
 
     asyncio.run(run())
 
@@ -510,7 +595,7 @@ def test_draft_issue_rejects_invalid_tool_payloads_and_unauthorized_sources(chat
 @TEAM
 def test_group_natural_language_issue_flow_and_permissions(chat):
     async def run():
-        gh = SimpleNamespace(create_issue=AsyncMock(return_value="https://github.com/VOD-Studio/ArkClash/issues/88"))
+        gh = publishing_github(88)
         chat.bot.github = gh
         chat.results["bug1.jpg"] = make_image("crimson")
         chat.results["fix1.jpg"] = make_image("gold")
@@ -537,7 +622,7 @@ def test_group_natural_language_issue_flow_and_permissions(chat):
             )
 
             params = chat.create.await_args.kwargs
-            assert [t["name"] for t in params["tools"]] == ["draft_issue"]
+            assert [t["name"] for t in params["tools"]] == ["draft_issue", "search_resolved_issues"]
             assert "绝密内测群名" not in str(params)
             user_parts = params["input"][-1]["content"]
             assert "Mate 70 开启 TUN 后 [IP] 报错" in user_parts[0]["text"]
@@ -688,7 +773,7 @@ def test_group_issue_command_album_and_reply(chat):
 @EXTRA
 def test_guest_private_chat_issue_drafting_and_owner_isolation(chat):
     async def run():
-        gh = SimpleNamespace(create_issue=AsyncMock(return_value="https://github.com/VOD-Studio/ArkClash/issues/91"))
+        gh = publishing_github(91)
         chat.bot.github = gh
         chat.results["dm1.jpg"] = make_image("green")
         async with chat.app:
@@ -701,7 +786,7 @@ def test_guest_private_chat_issue_drafting_and_owner_isolation(chat):
             # Guest can draft via natural language in private chat (no bot_profile tool!).
             chat.create.return_value = issue_tool_response(title="[ui] 访客私聊草稿", body="### 需求\n访客需求")
             await chat.send("帮我创建一个 issue，优化首页卡片", user=GUEST)
-            assert [t["name"] for t in chat.create.await_args.kwargs["tools"]] == ["draft_issue"]
+            assert [t["name"] for t in chat.create.await_args.kwargs["tools"]] == ["draft_issue", "search_resolved_issues"]
             guest_draft_msg = chat.messages[-1]
             assert guest_draft_msg["chat"]["id"] == GUEST
             guest_draft = chat.bot.store.get_draft(2)
@@ -740,7 +825,7 @@ def test_guest_private_chat_issue_drafting_and_owner_isolation(chat):
 @SECOND_ADMIN
 def test_equal_admins_have_isolated_direct_issue_drafts(chat):
     async def run():
-        gh = SimpleNamespace(create_issue=AsyncMock(return_value="https://github.com/VOD-Studio/ArkClash/issues/7"))
+        gh = publishing_github(7)
         chat.bot.github = gh
         second = chat.bot.admins[GUEST]
         second.github = gh

@@ -65,6 +65,16 @@ CREATE TABLE IF NOT EXISTS drafts (
     quoted_image_id TEXT
 );
 CREATE INDEX IF NOT EXISTS drafts_by_message ON drafts (tg_message_id);
+CREATE TABLE IF NOT EXISTS issue_subscriptions (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    state TEXT,
+    updated_at TEXT,
+    comments INTEGER,
+    last_comment INTEGER,
+    PRIMARY KEY (repo, number, user_id)
+);
 """
 
 
@@ -90,6 +100,14 @@ class Draft:
     tg_thread_id: int | None = None
     creator_id: int | None = None
     quoted_image_id: str | None = None
+
+
+@dataclass(frozen=True)
+class IssueCursor:
+    state: str
+    updated_at: str
+    comments: int
+    last_comment: int
 
 
 class Store:
@@ -328,10 +346,13 @@ class Store:
         cur = self.db.execute("UPDATE drafts SET status = ? WHERE id = ? AND status = ?", (new, draft_id, old))
         return cur.rowcount == 1
 
-    def update_draft(self, draft_id: int, title: str, body: str, labels: list[str]) -> Draft:
+    def update_draft(
+        self, draft_id: int, title: str, body: str, labels: list[str], *, remove_image: bool = False,
+    ) -> Draft:
         self.db.execute(
-            "UPDATE drafts SET title = ?, body = ?, labels = ?, status = 'pending' WHERE id = ?",
-            (title, body, json.dumps(labels), draft_id),
+            "UPDATE drafts SET title = ?, body = ?, labels = ?, status = 'pending', "
+            "quoted_image_id = CASE WHEN ? THEN NULL ELSE quoted_image_id END WHERE id = ?",
+            (title, body, json.dumps(labels), remove_image, draft_id),
         )
         return self.get_draft(draft_id)
 
@@ -346,17 +367,44 @@ class Store:
                 (draft_id,),
             )
 
-    def issue_numbers(self, repo: str, user_id: int | None) -> Iterator[int]:
+    def issue_owners(self, repo: str, user_id: int | None = None) -> Iterator[tuple[int, int]]:
         """Newest first, excluding old repositories and non-canonical issue URLs."""
         prefix = f"https://github.com/{repo}/issues/"
         sql = (
-            "SELECT number FROM ("
-            "SELECT issue_url, CAST(substr(issue_url, length(:prefix) + 1) AS INTEGER) AS number "
+            "SELECT number, creator_id FROM ("
+            "SELECT issue_url, creator_id, CAST(substr(issue_url, length(:prefix) + 1) AS INTEGER) AS number "
             "FROM issue_owners WHERE :user IS NULL OR creator_id = :user"
             ") WHERE number > 0 AND issue_url = :prefix || number ORDER BY number DESC"
         )
         for row in self.db.execute(sql, {"prefix": prefix, "user": user_id}):
-            yield row["number"]
+            yield row["number"], row["creator_id"]
+
+    def issue_numbers(self, repo: str, user_id: int | None) -> Iterator[int]:
+        for number, _ in self.issue_owners(repo, user_id):
+            yield number
+
+    def subscription(self, repo: str, number: int, user_id: int) -> bool | None:
+        """Missing means follow ownership; a NULL state is an explicit opt-out."""
+        row = self.db.execute(
+            "SELECT state IS NOT NULL FROM issue_subscriptions WHERE repo = ? AND number = ? AND user_id = ?",
+            (repo, number, user_id),
+        ).fetchone()
+        return None if row is None else bool(row[0])
+
+    def subscriptions(self, repo: str) -> Iterator[tuple[int, int, IssueCursor | None]]:
+        rows = self.db.execute(
+            "SELECT number, user_id, state, updated_at, comments, last_comment FROM issue_subscriptions WHERE repo = ?",
+            (repo,),
+        )
+        for number, user, state, updated, comments, last in rows:
+            yield number, user, IssueCursor(state, updated, comments, last) if state else None
+
+    def set_subscription(self, repo: str, number: int, user_id: int, cursor: IssueCursor | None) -> None:
+        values = (cursor.state, cursor.updated_at, cursor.comments, cursor.last_comment) if cursor else (None,) * 4
+        self.db.execute(
+            "INSERT OR REPLACE INTO issue_subscriptions VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (repo, number, user_id, *values),
+        )
 
     def owns_issue(self, user_id: int, url: str) -> bool:
         return self.db.execute(

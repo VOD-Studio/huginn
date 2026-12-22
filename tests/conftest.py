@@ -60,7 +60,7 @@ def chat(monkeypatch, request):
                 result = {"file_id": fid, "file_unique_id": f"u-{fid}", "file_path": f"photos/{fid}.jpg"}
             else:
                 result = {**results["getFile"], "file_id": fid}
-        elif api in ("sendMessage", "sendPhoto"):
+        elif api in ("sendMessage", "sendPhoto", "sendDocument"):
             data = request_data.parameters
             sent.append(data)
             chat_type = "supergroup" if int(data["chat_id"]) < 0 else "private"
@@ -80,7 +80,7 @@ def chat(monkeypatch, request):
             assert api in {
                 "deleteMessage", "editMessageText", "sendChatAction", "setMessageReaction", "answerCallbackQuery", "editMessageReplyMarkup",
                 "setMyName", "setMyShortDescription", "setMyDescription", "setMyProfilePhoto",
-                "removeMyProfilePhoto", "setMyCommands", "leaveChat",
+                "removeMyProfilePhoto", "setMyCommands", "deleteMyCommands", "leaveChat",
             }
             result = True
         return 200, json.dumps({"ok": True, "result": result}).encode()
