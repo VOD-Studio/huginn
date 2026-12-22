@@ -12,7 +12,7 @@ import pytest
 from PIL import Image
 from telegram.error import BadRequest
 
-from huginn.github import GitHub, GitHubIssue, IssueConflict
+from huginn.github import GitHub, GitHubError, GitHubIssue, IssueConflict
 from huginn.spec import Range
 
 OWNER = 42
@@ -233,9 +233,85 @@ def test_quoted_image_upload_failure_and_text_only(chat):
 
 
 @TEAM
+def test_issues_private_pagination_access_and_edit(chat):
+    async def run():
+        def get_issue(n):
+            if n == 8:
+                raise GitHubError("private failure details")
+            return GitHubIssue(n, f"标题 <{n}>", "原文", ["bug"], "v1", "closed" if n == 9 else "open")
+
+        gh = SimpleNamespace(get_issue=AsyncMock(side_effect=get_issue), update_issue=AsyncMock())
+        for admin in chat.bot.admins.values():
+            admin.github = gh
+        repo = chat.bot.cfg.github_repo
+
+        def submit(store, creator, number, target=repo):
+            draft = store.add_draft(store.add_job("来源", "材料"), "旧标题", "旧正文", [], creator_id=creator)
+            store.mark_created(draft.id, f"https://github.com/{target}/issues/{number}")
+
+        for number in [1, 7, 8, 9, 10, 6]:
+            submit(chat.bot.store, GUEST, number)
+        submit(chat.bot.store, GUEST, 100, "another/repo")
+        submit(chat.bot.admins[ADMIN2].store, ADMIN2, 11)
+        submit(chat.bot.store, ADMIN2, 12)
+        async with chat.app:
+            await chat.send("/issues", user=GUEST2)
+            assert "没有找到提交记录" in chat.sent[-1]["text"]
+            await chat.send("/issues all", user=GUEST)
+            assert "只有管理员" in chat.sent[-1]["text"]
+            gh.get_issue.assert_not_awaited()
+
+            await chat.send("@HuginnBot 列出我提交过的 issue", -1, user=GUEST, mention="@HuginnBot")
+            listing, notice = chat.messages[-2:]
+            assert listing["chat"]["id"] == GUEST and notice["chat"]["id"] == -1
+            assert "标题" not in notice["text"] and "私聊" in notice["text"]
+            assert "#10 · 开放中 · 标题 &lt;10&gt;" in listing["text"]
+            assert "#9 · 已关闭" in listing["text"] and "#8 · 暂时无法获取详情" in listing["text"]
+            assert [call.args[0] for call in gh.get_issue.await_args_list] == [10, 9, 8, 7, 6]
+            rows = listing["reply_markup"]["inline_keyboard"]
+            assert rows[0][0]["url"] == f"https://github.com/{repo}/issues/10"
+            assert rows[-1][0]["text"] == "下一页"
+            await chat.click(listing, user=GUEST, data="i:all:0")
+            await chat.click(listing, user=GUEST2, data="i:mine:1")
+            await chat.click(listing, user=GUEST, data="i:edit:11")
+            assert not chat.calls["editMessageText"] and len(chat.messages) == 4
+            await chat.click(listing, user=GUEST, data=rows[-1][0]["callback_data"])
+            page = chat.calls["editMessageText"][-1].parameters
+            assert "第 2 页" in page["text"] and "#1 ·" in page["text"]
+            back = page["reply_markup"]["inline_keyboard"][-1][0]
+            assert back["text"] == "上一页"
+            await chat.click(listing, user=GUEST, data=back["callback_data"])
+            assert "第 1 页" in chat.calls["editMessageText"][-1].parameters["text"]
+
+            await chat.click(listing, user=GUEST, column=1)
+            prompt = chat.messages[-1]
+            assert "编辑 #10" in prompt["text"]
+            assert chat.sent[-1]["reply_markup"]["force_reply"]
+            chat.create.assert_not_awaited()
+            chat.create.return_value = issue_json_response(title="改后的标题", body=None, labels=["bug"])
+            await chat.send("修改标题", user=GUEST, reply=prompt["message_id"])
+            assert "确认更新 #10" in chat.sent[-1]["reply_markup"]["inline_keyboard"][0][0]["text"]
+            gh.update_issue.assert_not_awaited()
+            await chat.click(user=GUEST)
+            gh.update_issue.assert_awaited_once_with(get_issue(10), title="改后的标题", body="原文", labels=["bug"])
+
+            await chat.send("我的 issues", user=ADMIN2)
+            mine = chat.messages[-1]
+            assert "#12 ·" in mine["text"] and "#11 ·" in mine["text"] and "#10 ·" not in mine["text"]
+            switch = mine["reply_markup"]["inline_keyboard"][-1][0]
+            await chat.click(mine, user=ADMIN2, data=switch["callback_data"])
+            everything = chat.calls["editMessageText"][-1].parameters["text"]
+            assert "#12 ·" in everything and "#11 ·" in everything and "#10 ·" in everything
+            await chat.send("/issues all")
+            assert chat.sent[-1]["text"] == everything
+
+    asyncio.run(run())
+
+
+@TEAM
 def test_edit_existing_issue_by_creator_and_admin(chat):
     async def run():
-        original = GitHubIssue(23, "旧标题", "原文\n![旧图](https://example.org/a.jpg)", ["custom"], "v1")
+        original = GitHubIssue(23, "旧标题", "原文\n![旧图](https://example.org/a.jpg)", ["custom"], "v1", "open")
         gh = SimpleNamespace(get_issue=AsyncMock(return_value=original), update_issue=AsyncMock())
         for admin in chat.bot.admins.values():
             admin.github = gh
@@ -279,7 +355,7 @@ def test_edit_existing_issue_by_creator_and_admin(chat):
 
 def test_edit_screenshot_and_conflict(chat):
     async def run():
-        original = GitHubIssue(42, "标题", "旧正文", ["bug"], "v1")
+        original = GitHubIssue(42, "标题", "旧正文", ["bug"], "v1", "open")
         gh = SimpleNamespace(
             get_issue=AsyncMock(return_value=original), update_issue=AsyncMock(),
             upload_issue_image=AsyncMock(return_value="https://example.org/screen.jpg"),
@@ -296,7 +372,7 @@ def test_edit_screenshot_and_conflict(chat):
             assert "1 张截图" in chat.sent[-1]["text"]
             chat.create.assert_not_awaited()
             gh.upload_issue_image.assert_not_awaited()
-            gh.get_issue.return_value = GitHubIssue(42, "已更新", "新内容", [], "v2")
+            gh.get_issue.return_value = GitHubIssue(42, "已更新", "新内容", [], "v2", "open")
             await chat.click()
             assert "已发生变化" in chat.calls["editMessageText"][-1].parameters["text"]
             gh.upload_issue_image.assert_not_awaited()

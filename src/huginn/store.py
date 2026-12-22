@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -344,6 +345,18 @@ class Store:
                 "ON CONFLICT (issue_url) DO NOTHING",
                 (draft_id,),
             )
+
+    def issue_numbers(self, repo: str, user_id: int | None) -> Iterator[int]:
+        """Newest first, excluding old repositories and non-canonical issue URLs."""
+        prefix = f"https://github.com/{repo}/issues/"
+        sql = (
+            "SELECT number FROM ("
+            "SELECT issue_url, CAST(substr(issue_url, length(:prefix) + 1) AS INTEGER) AS number "
+            "FROM issue_owners WHERE :user IS NULL OR creator_id = :user"
+            ") WHERE number > 0 AND issue_url = :prefix || number ORDER BY number DESC"
+        )
+        for row in self.db.execute(sql, {"prefix": prefix, "user": user_id}):
+            yield row["number"]
 
     def owns_issue(self, user_id: int, url: str) -> bool:
         return self.db.execute(

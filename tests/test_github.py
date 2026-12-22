@@ -8,12 +8,12 @@ import pytest
 from huginn.github import GitHub, GitHubError, GitHubIssue, IssueConflict
 
 
-ORIGINAL = GitHubIssue(42, "Old", "", ["bug", "ui"], "2026-01-01T00:00:00Z")
+ORIGINAL = GitHubIssue(42, "Old", "", ["bug", "ui"], "2026-01-01T00:00:00Z", "closed")
 
 
 def issue(**changes):
     return {
-        "number": 42, "title": "Old", "body": None, "updated_at": ORIGINAL.updated_at,
+        "number": 42, "title": "Old", "body": None, "updated_at": ORIGINAL.updated_at, "state": "closed",
         "labels": [{"name": "bug"}, {"name": "ui"}], **changes,
     }
 

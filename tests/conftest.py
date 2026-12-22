@@ -65,8 +65,10 @@ def chat(monkeypatch, request):
             sent.append(data)
             chat_type = "supergroup" if int(data["chat_id"]) < 0 else "private"
             result = {"message_id": next(ids), "date": 200, "chat": {"id": data["chat_id"], "type": chat_type},
-                      "from": BOT, "text": data.get("text"), "caption": data.get("caption"),
-                      "reply_markup": data.get("reply_markup")}
+                      "from": BOT, "text": data.get("text"), "caption": data.get("caption")}
+            # Telegram Message returns inline keyboards only, not ForceReply.
+            if "inline_keyboard" in (data.get("reply_markup") or {}):
+                result["reply_markup"] = data["reply_markup"]
             if data.get("message_thread_id") is not None:
                 result.update(is_topic_message=True, message_thread_id=data["message_thread_id"])
             messages.append(result)

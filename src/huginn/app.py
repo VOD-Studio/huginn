@@ -21,6 +21,7 @@ from telegram import (
     BotCommandScopeChat,
     CallbackQuery,
     Document,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -56,6 +57,7 @@ from telegram.ext import (
 from .config import Config, ConfigError
 from .edits import IssueEdit, edit_request
 from .github import GitHub, GitHubError, IssueConflict
+from .issues import issue_page, issue_scope
 from .llm import IssueDraft, Summarizer
 from .media import (
     SUMMARY_IMAGE_MAX_SIDE,
@@ -96,6 +98,7 @@ STATUS_TEXT = {
 CHAT_HELP = """<b>Huginn · AI 聊天与 issue</b>
 私聊直接发文字、图片或用 /chat 提问，也可以回复图片提问。群里 @我、回复我的消息，或发 /chat 问题（都可附带或回复图片），我会在原群公开回复。
 在私聊或群里都可以直接说「创建一个 issue，…」，或发 /issue 需求描述（可附带或回复图片/消息）生成待确认的 GitHub issue 草稿卡片；草稿支持点按钮 ✅ 创建、🔄 重新生成或 ✖️ 取消，回复草稿卡片（可附图片）可继续修改。群里的草稿仅发起人本人和管理员可操作。
+/issues — 私聊列出我提交的 issue，支持翻页、打开和编辑。管理员可用 /issues all 查看全部提交。
 /edit 123 修改说明 — 编辑自己通过我提交的 issue，管理员可编辑本仓库所有 issue。可附带或回复截图，预览后确认才会更新。也可以直接回复「已创建」卡片。
 每个人的对话按私聊、群和话题分开。/new 只清空你在当前对话里的上下文。"""
 
@@ -382,6 +385,7 @@ class Huginn:
         self._album_delay = ALBUM_DELAY
         self._edits: dict[tuple[int, int], IssueEdit] = {}
         self._editing: set[int] = set()
+        self._edit_prompts: dict[tuple[int, int], int] = {}
 
         # Bind each admin's handlers once. Shared clients, group records and chat
         # locks stay on the same event loop. Never swap the active user on an update.
@@ -422,6 +426,7 @@ class Huginn:
             app.add_handler(MessageHandler(inbox, admin.on_private))
         app.add_handler(CommandHandler("chat", self.cmd_chat, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler("issue", self.cmd_issue, filters=chat_user & (private | groups)))
+        app.add_handler(CommandHandler("issues", self.cmd_issues, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler("edit", self.cmd_edit, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler("new", self.cmd_new, filters=chat_user & (private | groups)))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_help, filters=chat_user & private))
@@ -462,7 +467,7 @@ class Huginn:
                 await self.admins[user_id or self.cfg.owner_id].profile.restore_menu(bot)
             else:
                 await bot.set_my_commands(
-                    [BotCommand(name, COMMANDS[name]) for name in ("chat", "new", "issue", "edit", "help")],
+                    [BotCommand(name, COMMANDS[name]) for name in ("chat", "new", "issue", "issues", "edit", "help")],
                     scope=BotCommandScopeChat(user_id),
                 )
         except TelegramError as e:
@@ -835,11 +840,19 @@ class Huginn:
     async def chat(
         self, msg: Message, question: str, media: list[PhotoSize | Document] | None = None,
     ) -> None:
+        reply = reply_target(msg)
+        if reply and msg.chat.type == ChatType.PRIVATE:
+            number = self._edit_prompts.get((msg.chat_id, reply.message_id))
+            if number is not None:
+                await self._preview_edit(msg, number, question, media or ())
+                return
+        if not media and (scope := issue_scope(question)):
+            await self._show_issues(msg, scope)
+            return
         if request := edit_request(question):
             await self._preview_edit(msg, *request, media or ())
             return
         chat_media = list(media) if media else []
-        reply = reply_target(msg)
         if not chat_media and reply and (reply_media := image_attachment(reply)):
             chat_media = [reply_media]
         reply_text = ""
@@ -907,6 +920,70 @@ class Huginn:
             stored_q = question or ("[图片]" if len(encoded_images) == 1 else f"[{len(encoded_images)}张图片]")
             conversation.remember(stored_q, answer, self.cfg.chunk_chars, images=encoded_images)
 
+    async def cmd_issues(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        if context.args and context.args != ["all"]:
+            await msg.reply_text("用法：/issues，管理员可用 /issues all。")
+            return
+        await self._show_issues(msg, "all" if context.args else "mine")
+
+    async def _issue_page(self, user_id: int, scope: str, page: int):
+        return await issue_page(
+            (admin.store for admin in self.admins.values()), self.github, self.cfg.github_repo,
+            user_id, scope, page, admin=user_id in self.admins,
+        )
+
+    async def _show_issues(self, msg: Message, scope: str) -> None:
+        user_id = msg.from_user.id
+        if scope == "all" and user_id not in self.admins:
+            await msg.reply_text("只有管理员可以查看全部提交。用 /issues 查看自己的提交。")
+            return
+        text, keyboard = await self._issue_page(user_id, scope, 0)
+        try:
+            await msg.get_bot().send_message(
+                user_id, text, parse_mode=ParseMode.HTML, reply_markup=keyboard, link_preview_options=NO_PREVIEW,
+            )
+        except (Forbidden, BadRequest):
+            await msg.reply_text("无法发送私聊消息，请先私聊我发送 /start，再用 /issues 查询。")
+            return
+        if msg.chat.type != ChatType.PRIVATE:
+            await msg.reply_text("列表已发到私聊。")
+
+    async def _issue_list_callback(self, query: CallbackQuery, rest: str) -> None:
+        user_id = query.from_user.id
+        msg = query.message
+        action, _, value = rest.partition(":")
+        if (
+            msg.chat.type != ChatType.PRIVATE or msg.chat_id != user_id or user_id not in self.cfg.chat_user_ids
+            or action not in ("mine", "all", "edit") or not value.isascii() or not value.isdecimal()
+            or len(value) > 10 or (action == "all" and user_id not in self.admins)
+        ):
+            await query.answer("无法操作这个列表。", show_alert=True)
+            return
+        number = int(value)
+        if action == "edit":
+            if not self._can_edit_issue(user_id, number):
+                await query.answer("只能编辑自己的提交。", show_alert=True)
+                return
+            await query.answer()
+            prompt = await msg.reply_text(
+                f"编辑 #{number}：请回复这条消息，写下修改说明或发送补充截图。15 分钟内有效。",
+                reply_markup=ForceReply(input_field_placeholder="输入修改说明或发送截图"),
+            )
+            key = (user_id, prompt.message_id)
+            self._edit_prompts[key] = number
+            asyncio.get_running_loop().call_later(900, self._edit_prompts.pop, key, None)
+            return
+        await query.answer()
+        text, keyboard = await self._issue_page(user_id, action, number)
+        try:
+            await query.edit_message_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=keyboard, link_preview_options=NO_PREVIEW,
+            )
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                raise
+
     async def cmd_edit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
         await self._edit_command(msg, msg.text[msg.entities[0].length :], ())
@@ -929,7 +1006,8 @@ class Huginn:
 
     def _can_edit_issue(self, user_id: int, number: int) -> bool:
         return user_id in self.admins or (
-            user_id in self.cfg.chat_user_ids and self.groups.owns_issue(user_id, self._issue_url(number))
+            user_id in self.cfg.chat_user_ids
+            and any(admin.store.owns_issue(user_id, self._issue_url(number)) for admin in self.admins.values())
         )
 
     async def _preview_edit(
@@ -1497,6 +1575,9 @@ class Huginn:
             return
         user_id = query.from_user.id
         kind, _, rest = (query.data or "").partition(":")
+        if kind == "i":
+            await self._issue_list_callback(query, rest)
+            return
         if kind == "e":
             await self._confirm_edit(query, rest)
             return

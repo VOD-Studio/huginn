@@ -23,6 +23,7 @@ class GitHubIssue:
     body: str
     labels: list[str]
     updated_at: str
+    state: str
 
 
 def _parse_issue(resp: httpx.Response, number: int) -> GitHubIssue:
@@ -35,7 +36,7 @@ def _parse_issue(resp: httpx.Response, number: int) -> GitHubIssue:
         raise GitHubError("GitHub 返回的 Issue 编号不匹配。")
     return GitHubIssue(
         number, data["title"], data["body"] or "",
-        [label["name"] for label in data["labels"]], data["updated_at"],
+        [label["name"] for label in data["labels"]], data["updated_at"], data["state"],
     )
 
 
