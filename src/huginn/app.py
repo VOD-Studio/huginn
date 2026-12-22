@@ -442,7 +442,7 @@ class Huginn:
         self.diagnosis = Diagnosis()
         self.reports = Reports(cfg, self.groups)
         self.builds = Builds(cfg, self.groups, self.access.users)
-        self.votes = Votes(cfg, self.groups, self.access.users)
+        self.votes = Votes(cfg, self.groups, self.access)
         self.streams = Streams()
         self._conversations: dict[tuple[int, int | None, int], Conversation] = defaultdict(Conversation)
         self._albums: dict[tuple[int, str], list[Message]] = {}
@@ -610,13 +610,7 @@ class Huginn:
             return None
 
     def _can_draft_issue(self, msg: Message) -> bool:
-        return bool(
-            msg.from_user
-            and msg.from_user.id in self.access.users
-            and not msg.sender_chat
-            and not msg.forward_origin
-            and msg.chat.type in (ChatType.PRIVATE, ChatType.GROUP, ChatType.SUPERGROUP)
-        )
+        return not msg.forward_origin and self.access.filter(msg)
 
     def _direct_issue_source_label(self, msg: Message) -> str:
         if msg.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
@@ -638,7 +632,7 @@ class Huginn:
             return user_id == chat_id and user_id in self.access.users
         if user_id in self.admins:
             return True
-        return draft.creator_id is not None and user_id == draft.creator_id and user_id in self.access.users
+        return user_id == draft.creator_id and self.access.allowed(user_id, chat_id)
 
     def _draft_matches_message(self, draft: Draft, msg: Message) -> bool:
         if self._draft_chat_id(draft) != msg.chat_id:
@@ -849,13 +843,13 @@ class Huginn:
         await self._try_delete(update.effective_message)
         self.groups.enable_chat(chat.id, chat.title or str(chat.id))
         warning = await self.privacy_warning(context.bot, chat.id)
-        await self.dm(context.bot, f"开始记录「{esc(chat.title)}」。{warning}", parse_mode=ParseMode.HTML)
+        await self.dm(context.bot, f"开始记录「{esc(chat.title)}」，已开放群成员使用机器人。{warning}", parse_mode=ParseMode.HTML)
 
     async def cmd_disable(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat = update.effective_chat
         await self._try_delete(update.effective_message)
         self.groups.disable_chat(chat.id)
-        await self.dm(context.bot, f"停止记录「{esc(chat.title)}」。已经记下的消息会按保留期自动删除。", parse_mode=ParseMode.HTML)
+        await self.dm(context.bot, f"停止记录「{esc(chat.title)}」，不再默认开放群成员使用。已经记下的消息会按保留期自动删除。", parse_mode=ParseMode.HTML)
 
     async def cmd_admin_control(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
@@ -885,7 +879,12 @@ class Huginn:
         msg = update.effective_message
         user = msg.from_user.id
         command = msg.text[1:msg.entities[0].length].partition("@")[0].lower()
-        if command == "panel":
+        if command == "panel" and user not in self.access.users:
+            await msg.reply_text(
+                "本群成员可用 /chat 提问、/issue 反馈、/diagnose 排查、/web 联网、/download 下载、"
+                "/vote 投票和 /rank 查看排行。私聊控制面板需要管理员授权。"
+            )
+        elif command == "panel":
             await self.panel.show(self, msg)
         elif command == "download":
             await self.releases.download(msg, self.github, msg.text[msg.entities[0].length:].strip())
@@ -954,7 +953,7 @@ class Huginn:
             await msg.reply_text(str(exc))
             return
         async with self.conversation(msg).lock:
-            if msg.from_user.id not in self.access.users:
+            if not self.access.filter(msg):
                 return
             try:
                 await self.streams.generate(msg, topic_id(msg), lambda emit: self.llm.search_web(query))
@@ -1000,7 +999,7 @@ class Huginn:
             await msg.reply_text(f"{self.knowledge.stats()}\n用 /kb 问题 查询项目资料。")
             return
         async with self.conversation(msg).lock:
-            if msg.from_user.id not in self.access.users:
+            if not self.access.filter(msg):
                 return
             try:
                 await self.streams.generate(
@@ -1169,7 +1168,7 @@ class Huginn:
                     log.warning("chat image download failed (%s)", type(e).__name__)
                     await msg.reply_text("暂时无法从 Telegram 下载图片，请稍后再试。")
                     return
-            if msg.from_user.id not in self.access.users:
+            if not self.access.filter(msg):
                 return
             question = redact(question) if question else ""
 
@@ -1290,6 +1289,9 @@ class Huginn:
         if scope.startswith("all") and user_id not in self.admins:
             await msg.reply_text("只有管理员可以查看全部提交。用 /issues 查看自己的提交。")
             return
+        if user_id not in self.access.users:
+            await msg.reply_text("个人提交列表仅通过私聊发送，请先联系管理员开通私聊权限。")
+            return
         text, keyboard = await self._issue_page(user_id, scope, 0)
         try:
             await msg.get_bot().send_message(
@@ -1357,9 +1359,9 @@ class Huginn:
         return f"https://github.com/{self.cfg.github_repo}/issues/{number}"
 
     def _can_edit_issue(self, user_id: int, number: int) -> bool:
-        return user_id in self.admins or (
-            user_id in self.access.users
-            and any(admin.store.owns_issue(user_id, self._issue_url(number)) for admin in self.admins.values())
+        # Callers check access in the originating chat before checking ownership.
+        return user_id in self.admins or any(
+            admin.store.owns_issue(user_id, self._issue_url(number)) for admin in self.admins.values()
         )
 
     async def _preview_edit(
@@ -1425,7 +1427,8 @@ class Huginn:
             await query.answer("预览已失效，请重新编辑。", show_alert=True)
             return
         number = edit.original.number
-        if query.from_user.id != edit.user_id or not self._can_edit_issue(edit.user_id, number):
+        if (query.from_user.id != edit.user_id or not self.access.allowed(edit.user_id, msg.chat_id)
+                or not self._can_edit_issue(edit.user_id, number)):
             await query.answer("只有发起人可以操作。", show_alert=True)
             return
         if action == "apply" and number in self._editing:
@@ -1957,7 +1960,7 @@ class Huginn:
             await self.votes.callback(query, rest)
             return
         if kind in ("diag", "follow"):
-            if user_id not in self.access.users or msg.forward_origin or (msg.chat.type == ChatType.PRIVATE and msg.chat_id != user_id):
+            if not self.access.allowed(user_id, msg.chat_id) or msg.forward_origin:
                 await query.answer("没有权限。", show_alert=True)
             elif kind == "diag":
                 target = self.admins.get(user_id, self) if msg.chat.type == ChatType.PRIVATE else self

@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 from httpx import HTTPError
 from telegram import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
-from telegram.constants import ChatType
 
 from .github import GitHubError, GitHubIssue, IssueConflict
 from .redact import redact
@@ -147,8 +146,7 @@ class IssueActions:
 
         msg, user_id = query.message, query.from_user.id
         if (
-            not isinstance(msg, Message) or user_id not in app.access.users or msg.forward_origin
-            or (msg.chat.type == ChatType.PRIVATE and msg.chat_id != user_id)
+            not isinstance(msg, Message) or not app.access.allowed(user_id, msg.chat_id) or msg.forward_origin
         ):
             await query.answer("无法操作这条消息。", show_alert=True)
             return

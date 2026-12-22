@@ -6,6 +6,7 @@ import asyncio
 import re
 import secrets
 from typing import TYPE_CHECKING
+from urllib.parse import urlencode
 
 from httpx import HTTPError
 from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
@@ -43,6 +44,22 @@ class IssueBrowser:
 
     async def handle(self, app: Huginn, msg: Message, action: str, arg: str) -> None:
         user = msg.from_user.id
+        if user not in app.access.users:
+            # Never publish the private discussion view or personal subscription state to a group.
+            term = arg.strip()
+            if action == "search" and 0 < len(term) <= 150:
+                query = urlencode({"q": f"is:issue {redact(term)}"})
+                url = f"https://github.com/{app.cfg.github_repo}/issues?{query}"
+            elif action == "detail" and re.fullmatch(r"#?[1-9][0-9]{0,9}", term):
+                url = app._issue_url(int(term.lstrip("#")))
+            elif action in ("subscribe", "unsubscribe"):
+                await msg.reply_text("订阅通知需要私聊权限，请联系管理员授权。")
+                return
+            else:
+                await msg.reply_text("用法：/search 关键词（最多 150 字）或 /detail 123。")
+                return
+            await msg.reply_text(url, link_preview_options=NO_PREVIEW)
+            return
         if not app.github:
             await msg.reply_text("还没配置 GITHUB_TOKEN，暂时无法查询。")
             return

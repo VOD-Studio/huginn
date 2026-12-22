@@ -601,9 +601,10 @@ def test_group_natural_language_issue_flow_and_permissions(chat):
         chat.results["fix1.jpg"] = make_image("gold")
         chat.bot.store.enable_chat(-1, "绝密内测群名")
         async with chat.app:
-            # Unauthorized stranger cannot trigger natural language issue drafting in group.
+            # A group member can ask for a draft but does not own anyone else's card.
             await chat.send("@HuginnBot 创建一个 issue", -1, user=STRANGER, topic=7, mention="@HuginnBot")
-            assert not chat.sent and not chat.create.await_count
+            assert chat.create.await_count == 1
+            assert "draft_issue" in {tool["name"] for tool in chat.create.await_args.kwargs["tools"]}
 
             # Authorized chat user replies to another member's bug message (text + photo) with @mention.
             bug_msg = {
@@ -643,7 +644,7 @@ def test_group_natural_language_issue_flow_and_permissions(chat):
             assert chat.bot.store.job_images(draft.job_id) == [(1, "bug1")]
             # Bot-directed message was not recorded as ordinary group chatter.
             recorded = chat.bot.store.fetch_messages(-1, Range(count=10, label=""))
-            assert [m.text for m in recorded] == ["@HuginnBot 创建一个 issue"]
+            assert not recorded
 
             # Follow-up in the same group/topic knows draft is still awaiting confirmation.
             chat.create.return_value = SimpleNamespace(status="completed", output_text="还没提交，等确认。")

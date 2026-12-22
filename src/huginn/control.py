@@ -41,21 +41,40 @@ class Access(filters.MessageFilter):
     def __init__(self, cfg: Config, store: Store):
         super().__init__()
         self.admins = cfg.admin_ids
+        self.groups = store
         self.db = store.db
         self.db.execute("CREATE TABLE IF NOT EXISTS chat_access (user_id INTEGER PRIMARY KEY, allowed INTEGER NOT NULL)")
+        # Never promote a group sender to the private chat / notification list.
         self.users = set(cfg.chat_user_ids)
+        self.blocked: set[int] = set()
         for uid, allowed in self.db.execute("SELECT user_id, allowed FROM chat_access"):
             if uid not in self.admins:
-                (self.users.add if allowed else self.users.discard)(uid)
+                self._update(uid, allowed)
+
+    def _update(self, uid: int, allowed: bool) -> None:
+        if allowed:
+            self.users.add(uid)
+            self.blocked.discard(uid)
+        else:
+            self.users.discard(uid)
+            self.blocked.add(uid)
+
+    def allowed(self, uid: int, chat_id: int) -> bool:
+        if chat_id > 0:
+            return uid == chat_id and uid in self.users
+        return uid in self.users or (uid not in self.blocked and self.groups.is_enabled(chat_id))
 
     def filter(self, message: Message) -> bool:
-        return bool(message.from_user and message.from_user.id in self.users and not message.sender_chat)
+        sender = message.from_user
+        return bool(sender and not sender.is_bot and not message.sender_chat
+                    and message.chat.type in (ChatType.PRIVATE, ChatType.GROUP, ChatType.SUPERGROUP)
+                    and self.allowed(sender.id, message.chat_id))
 
     def set(self, uid: int, allowed: bool) -> None:
         if uid in self.admins or not 0 < uid < 2**52:
             raise ValueError("不能修改此账号")
         self.db.execute("INSERT OR REPLACE INTO chat_access (user_id, allowed) VALUES (?, ?)", (uid, allowed))
-        (self.users.add if allowed else self.users.discard)(uid)
+        self._update(uid, allowed)
 
 
 def _button(text: str, action: str) -> InlineKeyboardButton:
@@ -108,8 +127,11 @@ class Panel:
         from .app import split_text
 
         guests = sorted(app.access.users - app.access.admins)
-        lines = ["管理员（仅配置可改）：" + "、".join(map(str, sorted(app.access.admins))), f"聊天用户：{len(guests)} 人"]
+        lines = ["已启用群的成员默认可在群内使用。",
+                 "管理员（仅配置可改）：" + "、".join(map(str, sorted(app.access.admins))), f"私聊授权：{len(guests)} 人"]
         lines.extend(str(uid) for uid in guests)
+        lines.append(f"已禁用（群聊和私聊）：{len(app.access.blocked)} 人")
+        lines.extend(str(uid) for uid in sorted(app.access.blocked))
         rows = [[_button("授权用户", "grant"), _button("撤销授权", "revoke")]]
         parts = split_text("\n".join(lines))
         for part in parts[:-1]:
@@ -134,8 +156,8 @@ class Panel:
         if not 0 < uid < 2**52 or uid == msg.get_bot().id or uid in app.admins:
             await msg.reply_text("不能修改管理员、机器人或无效账号。")
             return
-        if (uid in app.access.users) == allowed:
-            await msg.reply_text("该用户已获授权。" if allowed else "该用户没有聊天权限。")
+        if uid in (app.access.users if allowed else app.access.blocked):
+            await msg.reply_text("该用户已获私聊授权。" if allowed else "该用户已被禁用。")
             return
         label = "授予聊天和 Issue 权限" if allowed else "撤销聊天和 Issue 权限"
         try:

@@ -10,6 +10,7 @@ from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, 
 from telegram.constants import ChatType
 
 from .config import Config
+from .control import Access
 from .redact import redact
 from .store import Store
 
@@ -58,14 +59,14 @@ def _card(row: sqlite3.Row, delta: int = 0) -> tuple[str, InlineKeyboardMarkup]:
 
 
 class Votes:
-    def __init__(self, cfg: Config, store: Store, users: set[int]):
+    def __init__(self, cfg: Config, store: Store, access: Access):
         self.admins = cfg.admin_ids
-        self.users = users
+        self.access = access
         self.db = store.db
         self.db.executescript(_SCHEMA)
 
     def _allowed(self, msg: Message, user: int) -> bool:
-        return (user in self.users and not msg.forward_origin and (
+        return (self.access.allowed(user, msg.chat_id) and not msg.forward_origin and (
             msg.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
             or (msg.chat.type == ChatType.PRIVATE and msg.chat_id == user)
         ))

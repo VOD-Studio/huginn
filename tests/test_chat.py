@@ -88,7 +88,8 @@ def test_group_triggers_recording_and_topic_isolation(chat):
             await chat.send("@HuginnBot2 hi", -1, mention="@HuginnBot2")
             await chat.send("话题根消息", -1, topic=11, reply=11)
             await chat.send("/chat@OtherBot 你好", -1)
-            assert not chat.sent and not chat.create.await_count
+            assert len(chat.sent) == chat.create.await_count == 1
+            assert chat.create.await_args.kwargs["input"][0]["content"] == "hi"
             mid = await chat.send("👋 @huginnbot", -1, topic=11, mention="@huginnbot")
             assert chat.sent[-1]["chat_id"] == -1 and chat.sent[-1]["message_thread_id"] == 11
             assert chat.sent[-1]["reply_parameters"]["message_id"] == mid
@@ -105,7 +106,7 @@ def test_group_triggers_recording_and_topic_isolation(chat):
             assert len(chat.create.await_args.kwargs["input"]) == 1
             recorded = chat.bot.store.fetch_messages(-1, Range(count=20, label=""))
             assert [m.text for m in recorded] == [
-                "日常消息", "@HuginnBot hi", "[转发] @HuginnBot hi", "@HuginnBot2 hi", "话题根消息"
+                "日常消息", "[转发] @HuginnBot hi", "@HuginnBot2 hi", "话题根消息"
             ]
 
     asyncio.run(run())

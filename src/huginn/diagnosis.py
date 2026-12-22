@@ -172,7 +172,7 @@ class Diagnosis:
                 else:
                     check = await _choose(app, msg, history)
                     body = f"第 {len(history)} 步\n{_CHECKS[check]}"
-            if self._sessions.get(key) is not session or key[2] not in app.access.users:
+            if self._sessions.get(key) is not session or not app.access.allowed(key[2], msg.chat_id):
                 return
             footer = f"\n\n请回复本条消息继续。{_PRIVACY}" if check else ""
             sent = await msg.reply_text(f"{_HEADER}\n{body}{footer}", reply_markup=InlineKeyboardMarkup([buttons]))
@@ -212,7 +212,7 @@ class Diagnosis:
     async def callback(self, app: Huginn, query: CallbackQuery, rest: str) -> None:
         msg = query.message
         uid = query.from_user.id
-        if not isinstance(msg, Message) or uid not in app.access.users:
+        if not isinstance(msg, Message) or not app.access.allowed(uid, msg.chat_id):
             await query.answer("没有权限。", show_alert=True)
             return
         key = _key(msg, uid)

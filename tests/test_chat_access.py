@@ -17,6 +17,65 @@ EXTRA = pytest.mark.parametrize("chat", [str(GUEST)], indirect=True)
 FORWARD = {"type": "user", "date": 100, "sender_user": {"id": 3, "is_bot": False, "first_name": "User"}}
 
 
+def test_group_members_can_chat_and_vote_but_have_no_private_or_admin_access(chat):
+    async def run():
+        async with chat.app:
+            await chat.send("/enable", -81)
+            await chat.send("/chat 第一问", -81, user=GUEST, topic=3)
+            assert chat.sent[-1]["text"] == "回答" and chat.sent[-1]["message_thread_id"] == 3
+            assert "bot_profile" not in str(chat.create.await_args.kwargs["tools"])
+            await chat.send("追问", -81, user=GUEST, topic=3, reply=chat.messages[-1]["message_id"])
+            assert chat.create.await_args.kwargs["input"][0]["content"] == "第一问"
+            await chat.send("/vote 更好的日志", -81, user=GUEST, topic=3)
+            card = chat.messages[-1]
+            await chat.click(card, user=123)
+            await chat.send("/rank", -81, user=123, topic=3)
+            assert "1 票" in chat.sent[-1]["text"]
+            await chat.send("/detail 123", -81, user=GUEST)
+            assert chat.sent[-1]["text"].endswith("/issues/123") and chat.sent[-1]["chat_id"] == -81
+            await chat.send("/subscribe 123", -81, user=GUEST)
+            assert "私聊权限" in chat.sent[-1]["text"]
+            before = len(chat.sent)
+            await chat.send("/chat 私聊", user=GUEST)
+            await chat.send("/chat 别的群", -82, user=GUEST)
+            await chat.send("/disable", -81, user=GUEST)
+            await chat.send("/grant 123", -81, user=GUEST)
+            await chat.send("/s", -81, user=GUEST)
+            await chat.send("/chat 转发", -81, user=GUEST, forward_origin=FORWARD)
+            await chat.send("/chat 匿名", -81, user=GUEST, sender_chat={"id": -81, "type": "supergroup"})
+            assert len(chat.sent) == before and chat.bot.groups.is_enabled(-81)
+            assert chat.create.await_count == 2 and GUEST not in chat.bot.notifications.users
+            await chat.send("/disable", -81)
+            await chat.send("/chat 停用后", -81, user=GUEST)
+            await chat.click(card, user=123)
+            assert "没有权限" in chat.calls["answerCallbackQuery"][-1].parameters["text"]
+            assert chat.create.await_count == 2
+    asyncio.run(run())
+
+
+def test_revoke_default_member_persists_and_blocks_existing_buttons(chat):
+    from huginn.control import Access
+
+    async def run():
+        async with chat.app:
+            chat.bot.groups.enable_chat(-1, "群")
+            await chat.send("/vote 希望支持", -1, user=GUEST)
+            card = chat.messages[-1]
+            await chat.send(f"/revoke {GUEST}")
+            await chat.click()
+            await chat.click(card, user=GUEST)
+            assert not chat.calls["editMessageText"][-1].parameters["text"].startswith("功能需求")
+            assert "没有权限" in chat.calls["answerCallbackQuery"][-1].parameters["text"]
+            assert not Access(chat.bot.cfg, chat.bot.groups).allowed(GUEST, -1)
+            await chat.send("/chat 已被禁用", -1, user=GUEST)
+            chat.create.assert_not_awaited()
+            await chat.send(f"/grant {GUEST}")
+            await chat.click()
+            await chat.send("/chat 已重新授权", -1, user=GUEST)
+            assert chat.sent[-1]["text"] == "回答"
+    asyncio.run(run())
+
+
 def test_chat_access_defaults_and_config(chat, monkeypatch):
     owner = chat.bot.cfg.owner_id
     assert chat.bot.cfg.chat_user_ids == {owner}

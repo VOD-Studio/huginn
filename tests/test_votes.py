@@ -87,7 +87,7 @@ def test_vote_bounds_pagination_and_reinitialization(chat):
             await chat.click(card, user=71)
             await chat.send("/vote 超额", -10, user=71)
             assert "最多" in chat.sent[-1]["text"]
-            chat.bot.votes = Votes(chat.bot.cfg, chat.bot.groups, chat.bot.access.users)
+            chat.bot.votes = Votes(chat.bot.cfg, chat.bot.groups, chat.bot.access)
             await chat.send("/rank", -10)
             board = chat.messages[-1]
             assert "1 票 · 功能9" in board["text"] and "功能8" not in board["text"]
